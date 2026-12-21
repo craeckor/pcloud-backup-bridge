@@ -88,19 +88,11 @@ src/util/log.js              tiny structured logger
 test/                        node:test suites + mock-pcloud.js
 test/integration/            real-pCloud round trip (opt-in, skipped by default)
 deploy/                      systemd, OpenRC, NSSM installer
-scripts/                     operator shell scripts: scheduled backup + migration
-  backup-to-pcloud.sh        mailcow / config / docker volumes → pCloud
-  migrate-azure-to-pcloud.sh one-off move of an existing archive → pCloud
-  lib.sh                     shared logging, retries, locking, verified upload
-  backup.env.example         configuration template
 test/scripts/                acceptance suite for the shell scripts (bash, mock pCloud)
 ```
 
 One file, one job. `bin/pcloud-backup.js` is the only place that parses argv;
-`src/index.js` is the only place that constructs the object graph. The shell
-scripts in `scripts/` talk to the bridge **over HTTP only** (`pcloud-backup
-serve`), so they need no credential and cannot bypass encryption or the upload
-verification.
+`src/index.js` is the only place that constructs the object graph.
 
 ---
 

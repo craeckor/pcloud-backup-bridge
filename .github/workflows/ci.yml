@@ -23,6 +23,8 @@ jobs:
         include:
           # Windows is a supported target for the CLI and the service wrapper,
           # and it is where the temp-file cleanup and path handling differ.
+          - node: '18.17'
+            os: windows-latest
           - node: '20'
             os: windows-latest
           - node: '22'

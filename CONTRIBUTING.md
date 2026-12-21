@@ -35,12 +35,9 @@ npm run check        # syntax check only
 
 ## Before you open a pull request
 1. `npm test` passes.
-2. If you touched `scripts/`, `npm run test:scripts` passes.
-3. If you changed an invariant, update both
+2. If you changed an invariant, update both
    [AGENTS.md](AGENTS.md) and [docs/CONTRIBUTING.md](docs/CONTRIBUTING.md).
-4. If you changed behaviour an operator can see, update [README.md](README.md).
-5. No new secret in any tracked file. `scripts/backup.env` and `.env` are
-   git-ignored; only the `*.example` templates are tracked.
+3. If you changed behaviour an operator can see, update [README.md](README.md).
 
 The invariants in [docs/CONTRIBUTING.md#invariants](docs/CONTRIBUTING.md#invariants)
 are load-bearing. If a change requires breaking one, explain why in the pull

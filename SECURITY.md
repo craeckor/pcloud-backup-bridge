@@ -26,8 +26,6 @@ In scope:
 - Credential handling: any path where `PCLOUD_AUTH`, `BRIDGE_API_TOKEN`,
   `PCLOUD_ENCRYPTION_KEY` or `PCLOUD_APP_SECRET` can reach a log line, an error
   message, an HTTP response or `/health`.
-- The operator scripts (`scripts/`): a way to delete data that the operator did
-  not ask to delete, or to silently skip a backup while reporting success.
 
 Out of scope:
 

@@ -5,7 +5,6 @@ Four documents, four audiences. Start where you fit.
 | Document | Audience | Read it when |
 | --- | --- | --- |
 | [../README.md](../README.md) | **operators** | you want to install, configure, or call the bridge |
-| [../scripts/README.md](../scripts/README.md) | **operators** | you want to schedule backups or migrate an existing archive |
 | [../AGENTS.md](../AGENTS.md) | **AI agents**, new contributors | you are about to change code and need orientation |
 | [ARCHITECTURE.md](ARCHITECTURE.md) | **maintainers** | you need to understand design decisions and why |
 | [API.md](API.md) | **callers of internals** | you need a function's exact contract |
