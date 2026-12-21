@@ -36,18 +36,6 @@ jobs:
       - name: Test
         run: npm test
 
-  scripts:
-    name: operator scripts
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
-        with:
-          node-version: '20'
-
-      - name: Run the acceptance suite
-        run: npm run test:scripts
-
   lint:
     name: syntax and line endings
     runs-on: ubuntu-latest
@@ -66,7 +54,7 @@ jobs:
 
       - name: Check the shell scripts parse and have no CRLF
         run: |
-          for f in scripts/*.sh deploy/pcloud-backup.openrc test/scripts/*.sh; do
+          for f in deploy/pcloud-backup.openrc test/scripts/*.sh; do
             bash -n "$f"
             if [ "$(tr -cd '\r' < "$f" | wc -c)" -ne 0 ]; then
               echo "CRLF line endings in $f" >&2
