@@ -18,12 +18,12 @@ jobs:
       matrix:
         # 18.17 is the declared engine floor; 20 and 22 are the LTS lines most
         # deployments will actually run.
-        node: ['18.17', '20', '22']
+        node: ['18.17', '20', '22', '24', '26']
         os: [ubuntu-latest]
         include:
           # Windows is a supported target for the CLI and the service wrapper,
           # and it is where the temp-file cleanup and path handling differ.
-          - node: '20'
+          - node: ['18.17', '20', '22', '24', '26']
             os: windows-latest
     steps:
       - uses: actions/checkout@v4
