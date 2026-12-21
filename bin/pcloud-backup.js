@@ -22,6 +22,7 @@ Usage:
   pcloud-backup info                      Show account and bridge configuration
   pcloud-backup list [--prefix P] [--json]
   pcloud-backup upload <local-file> [--name NAME] [--source S] [--note N] [--prune]
+                          [--created-at ISO] [--overwrite true|false]
                           [--keep-last N] [--keep-days N] [--keep-daily N]
                           [--keep-weekly N] [--keep-monthly N]
   pcloud-backup download <id> <local-file>
@@ -32,41 +33,56 @@ Usage:
                           [--keep-daily N] [--keep-weekly N] [--keep-monthly N]
                           [--include-unreadable]
   pcloud-backup keygen                    Generate a base64 AES-256 key
-  pcloud-backup login                     OAuth code flow with a local redirect listener
-  pcloud-backup login-manual              OAuth code flow without a listener (paste the URL)
+  pcloud-backup login [--port 53682] [--host 127.0.0.1]
+                                          OAuth code flow with a local redirect listener
+  pcloud-backup login-manual [--redirect-uri URI] [--code URL-OR-CODE]
+                                          OAuth code flow without a listener (paste the URL)
   pcloud-backup token                     Show token status and expiry
   pcloud-backup check                     Validate configuration and connectivity
 
 Global options:
   --json          Machine readable output
-  --env <path>    Load configuration from this file instead of ./.env
+  --env <path>    Read configuration from this file (in addition to ./.env)
   --no-progress   Disable the upload/download progress line
   --verbose       Debug logging
 
 Configuration is read from environment variables, and from a .env file in the
 working directory (real environment variables take precedence).`;
 
+// Flags that never take a value. Any `--flag` not followed by `--` used to
+// consume the next token, so `upload --json file` / `download --json 123 out`
+// swallowed the positional argument.
+const BOOLEAN_FLAGS = new Set([
+  'json',
+  'verbose',
+  'help',
+  'no-progress',
+  'prune',
+  'dry-run',
+  'include-unreadable',
+]);
+
 function parseArgs(argv) {
   const args = [...argv];
-  let command = args.shift();
   const flags = {};
   const positional = [];
-  if (command === '--help' || command === '-h') {
-    command = 'help';
-  }
+  // Global options may appear before the command (`pcloud-backup --json list`,
+  // `pcloud-backup --env /etc/x list`), so parse all flags first and take the
+  // first positional token as the command.
   for (let i = 0; i < args.length; i += 1) {
     const arg = args[i];
     if (arg === '--help' || arg === '-h') {
       flags.help = true;
     } else if (arg.startsWith('--')) {
-      // `--name=value` is unambiguous, so a value may contain or start with
-      // anything, including another `--`. Without this, `--name --weird` was
-      // unrepresentable.
       const eq = arg.indexOf('=');
       if (eq > 2) {
         flags[arg.slice(2, eq)] = arg.slice(eq + 1);
       } else {
         const key = arg.slice(2);
+        if (BOOLEAN_FLAGS.has(key)) {
+          flags[key] = true;
+          continue;
+        }
         const next = args[i + 1];
         if (next === undefined || next.startsWith('--')) {
           flags[key] = true;
@@ -79,6 +95,8 @@ function parseArgs(argv) {
       positional.push(arg);
     }
   }
+  let command = positional.shift();
+  if (!command && flags.help) command = 'help';
   return { command, flags, positional };
 }
 
@@ -540,7 +558,7 @@ async function main() {
       if (!Number.isSafeInteger(id) || id <= 0) {
         throw new AppError('revisions requires a numeric backup id', { status: 400, code: 'bad_request' });
       }
-      const payload = await client.listRevisions(id);
+      const payload = await store.listRevisions(id);
       const revisions = (payload.revisions ?? []).map((r) => ({
         revisionId: r.revisionid,
         size: r.size,
