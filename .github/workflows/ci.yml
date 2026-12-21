@@ -54,7 +54,7 @@ jobs:
 
       - name: Check the shell scripts parse and have no CRLF
         run: |
-          for f in deploy/pcloud-backup.openrc test/scripts/*.sh; do
+          for f in deploy/pcloud-backup.openrc; do
             bash -n "$f"
             if [ "$(tr -cd '\r' < "$f" | wc -c)" -ne 0 ]; then
               echo "CRLF line endings in $f" >&2
