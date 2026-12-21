@@ -1,0 +1,24 @@
+node_modules/
+.env
+.env.*
+!.env.example
+# A real operator config: it holds the bridge API token. Only the *.example
+# template is ever tracked.
+scripts/
+*.log
+.DS_Store
+Thumbs.db
+coverage/
+dist/
+# Local test fixtures: a real ZIP and the pCloud app credentials used to upload
+# it during the manual round-trip test.
+test-upload/
+# Scratch output from scraping the pCloud docs.
+docs_dump.txt
+docs_final.txt
+errors.txt
+file.txt
+folder.txt
+general.txt
+method_details.txt
+oauth_2.0.txt

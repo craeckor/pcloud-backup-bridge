@@ -1,0 +1,51 @@
+#!/sbin/openrc-run
+# OpenRC service for Alpine Linux.
+# Install: cp deploy/pcloud-backup.openrc /etc/init.d/pcloud-backup
+#          chmod +x /etc/init.d/pcloud-backup
+#          rc-update add pcloud-backup default
+#          rc-service pcloud-backup start
+
+name="pcloud-backup"
+description="pCloud backup bridge"
+
+: "${PCLOUD_BACKUP_HOME:=/opt/pcloud-backup}"
+: "${PCLOUD_BACKUP_ENV:=/etc/pcloud-backup/env}"
+: "${PCLOUD_BACKUP_USER:=pcloud-backup}"
+# An upload of unknown size is spooled to a temp file before it is sent, because
+# pCloud rejects chunked uploads (up to 16 GiB by default). Keep that spool on
+# the data filesystem rather than in RAM (a tmpfs /tmp) or on a small root.
+: "${PCLOUD_BACKUP_SPOOL:=/var/lib/pcloud-backup}"
+export TMPDIR="${PCLOUD_BACKUP_SPOOL}"
+
+command="/usr/bin/node"
+command_args="${PCLOUD_BACKUP_HOME}/bin/pcloud-backup.js serve"
+command_user="${PCLOUD_BACKUP_USER}:${PCLOUD_BACKUP_USER}"
+directory="${PCLOUD_BACKUP_HOME}"
+
+pidfile="/run/${RC_SVCNAME}.pid"
+command_background="yes"
+
+depend() {
+    need net
+    after firewall
+}
+
+start_pre() {
+    checkpath --directory --owner "${PCLOUD_BACKUP_USER}:${PCLOUD_BACKUP_USER}" --mode 0750 /run
+    checkpath --directory --owner "${PCLOUD_BACKUP_USER}:${PCLOUD_BACKUP_USER}" --mode 0700 "${PCLOUD_BACKUP_SPOOL}"
+    if [ ! -f "${PCLOUD_BACKUP_ENV}" ]; then
+        eerror "Missing environment file: ${PCLOUD_BACKUP_ENV}"
+        return 1
+    fi
+    # `set -a` exports everything the file defines. Listing the variables by
+    # hand silently dropped any setting not in the list, so a perfectly valid
+    # PCLOUD_SCRYPT_N or BRIDGE_MAX_UPLOAD_BYTES in the env file was ignored
+    # with no warning.
+    set -a
+    # shellcheck disable=SC1090
+    . "${PCLOUD_BACKUP_ENV}"
+    set +a
+    # Re-assert the spool location: the env file must not move it back onto a
+    # tmpfs, where a multi-gigabyte spool would be charged to RAM.
+    export TMPDIR="${PCLOUD_BACKUP_SPOOL}"
+}

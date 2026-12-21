@@ -1,0 +1,143 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { randomBytes } from 'node:crypto';
+import { Readable } from 'node:stream';
+import { MockPCloud } from './mock-pcloud.js';
+import { PCloudClient } from '../src/pcloud/client.js';
+import { silentLogger } from '../src/util/log.js';
+
+/**
+ * These tests pin the timeout behaviour of the download path.
+ *
+ * The bug they exist for: `downloadFile` used `AbortSignal.timeout(120_000)`
+ * over the entire response. That signal stays attached to the body stream, so
+ * every download slower than 120 s was aborted with "The operation was aborted
+ * due to timeout". pCloud throttles per connection, so a 1 GiB object takes far
+ * longer than that — meaning large backups could be uploaded but never read
+ * back. The timeout must bound only the wait for response headers.
+ */
+
+async function setup() {
+  const mock = await new MockPCloud().listen();
+  const client = new PCloudClient({
+    apiHost: `http://${mock.host}`,
+    auth: 'test-token',
+    logger: silentLogger,
+    retryBaseDelayMs: 1,
+  });
+  return { mock, client };
+}
+
+/**
+ * Puts a file in the mock's store directly.
+ *
+ * The test below is about download timeouts, so it does not need a real upload:
+ * a 256 KiB multipart POST through loopback adds moving parts (and, under load,
+ * occasional connect failures) without exercising anything it asserts.
+ */
+function seedFile(mock, data) {
+  const fileid = mock.nextFileId++;
+  const now = new Date(0).toUTCString();
+  mock.files.set(fileid, { fileid, name: 'seeded.bin', folderid: 0, data, created: now, modified: now, hash: 0 });
+  return fileid;
+}
+
+test('a slow download is not aborted by the headers timeout', async () => {
+  const { mock, client } = await setup();
+  try {
+    const payload = randomBytes(256 * 1024);
+    const id = seedFile(mock, payload);
+
+    // A headers budget far shorter than the body will take to consume.
+    const { stream } = await client.downloadFile(id, { headersTimeoutMs: 50 });
+
+    let received = 0;
+    for await (const chunk of Readable.fromWeb(stream)) {
+      received += chunk.length;
+      // Simulate a throttled connection: 20 ms per chunk is orders of magnitude
+      // slower than the 50 ms headers budget.
+      await new Promise((r) => setTimeout(r, 20));
+    }
+    assert.equal(received, payload.length, 'the slow body was truncated');
+  } finally {
+    await mock.close();
+  }
+});
+
+test('downloadFile still fails when no response arrives at all', async () => {
+  // The timeout must not be removed entirely: a server that never answers has
+  // to fail rather than hang forever.
+  const client = new PCloudClient({
+    apiHost: 'http://127.0.0.1:1',
+    auth: 'test-token',
+    logger: silentLogger,
+    retryBaseDelayMs: 1,
+  });
+  await assert.rejects(
+    () => client.downloadFile(1, { headersTimeoutMs: 30 }),
+    (err) => /no response body|abort|fetch failed|ECONNREFUSED|connect/i.test(String(err?.message ?? err)),
+  );
+});
+
+test('a network error never echoes the credential-bearing URL', async () => {
+  // undici includes the full URL in "Failed to parse URL from ..." errors. Since
+  // the token is a query parameter, that message used to leak it into logs, the
+  // HTTP error body and the unauthenticated /health endpoint.
+  const client = new PCloudClient({
+    apiHost: 'http://api pcloud.com',
+    auth: 'SUPERSECRETTOKEN',
+    fetchImpl: async (url) => {
+      throw new TypeError(`Failed to parse URL from ${url}`);
+    },
+    logger: silentLogger,
+    retries: 0,
+  });
+  await assert.rejects(client.call('userinfo', {}), (err) => {
+    assert.doesNotMatch(err.message, /SUPERSECRETTOKEN/);
+    assert.doesNotMatch(JSON.stringify(err.details ?? {}), /SUPERSECRETTOKEN/);
+    return true;
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Download URL construction
+// ---------------------------------------------------------------------------
+// getfilelink's host/path come from pCloud's JSON, so they are a
+// trusted-response boundary. Naive concatenation of a hostile path turns
+// `https://cdn.pcloud.com` + `@evil.com/x` into a URL whose host is evil.com.
+
+test('a hostile download path cannot redirect to another host', () => {
+  const client = new PCloudClient({ apiHost: 'api.pcloud.com', auth: 't', fetchImpl: async () => {}, logger: silentLogger });
+  const bad = [
+    { hosts: ['cdn.pcloud.com'], path: '@evil.com/payload' },
+    { hosts: ['cdn.pcloud.com'], path: '//evil.com/x' },
+    { hosts: ['cdn.pcloud.com'], path: 'relative/x' },
+    { hosts: ['cdn.pcloud.com'], path: '' },
+    { hosts: ['cdn.pcloud.com'], path: undefined },
+  ];
+  for (const link of bad) {
+    assert.throws(() => client.downloadUrl(link, 1), /malformed download path/, JSON.stringify(link.path));
+  }
+});
+
+test('a hostile download host cannot inject an authority or query', () => {
+  const client = new PCloudClient({ apiHost: 'api.pcloud.com', auth: 't', fetchImpl: async () => {}, logger: silentLogger });
+  const bad = [
+    { hosts: ['cdn.pcloud.com@evil.com'], path: '/x' },
+    { hosts: ['cdn.pcloud.com/evil'], path: '/x' },
+    { hosts: ['cdn.pcloud.com?x=1'], path: '/x' },
+    { hosts: ['cdn.pcloud.com#x'], path: '/x' },
+    { hosts: ['evil.com\\@x'], path: '/x' },
+    { hosts: [], path: '/x' },
+    { hosts: undefined, path: '/x' },
+  ];
+  for (const link of bad) {
+    assert.throws(() => client.downloadUrl(link, 1), /malformed download host/, JSON.stringify(link.hosts));
+  }
+});
+
+test('a normal getfilelink response still builds the expected URL', () => {
+  const client = new PCloudClient({ apiHost: 'api.pcloud.com', auth: 't', fetchImpl: async () => {}, logger: silentLogger });
+  const url = client.downloadUrl({ hosts: ['c35.pcloud.com'], path: '/path/file.bin' }, 1);
+  assert.equal(url, 'https://c35.pcloud.com/path/file.bin');
+});

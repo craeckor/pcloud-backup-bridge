@@ -1,0 +1,40 @@
+services:
+  pcloud-backup:
+    build: .
+    image: pcloud-backup-bridge:latest
+    container_name: pcloud-backup
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      BRIDGE_HOST: 0.0.0.0
+      BRIDGE_PORT: "8787"
+      # An upload of unknown size is spooled to a temp file before it is sent,
+      # because pCloud rejects chunked uploads. Point the spool at a disk-backed
+      # volume: a tmpfs would hold that plaintext copy in RAM, and the default
+      # spool ceiling is 16 GiB.
+      TMPDIR: /spool
+    ports:
+      # Bind to loopback only; put a reverse proxy in front for remote access.
+      - "127.0.0.1:8787:8787"
+    volumes:
+      # Disk-backed spool directory. Give it room for the largest backup whose
+      # size the client cannot declare up front.
+      - ./spool:/spool
+    read_only: true
+    tmpfs:
+      # Small tmpfs for anything else that wants /tmp. The spool deliberately
+      # does not live here.
+      - /tmp:size=64m
+    security_opt:
+      - no-new-privileges:true
+    healthcheck:
+      test:
+        - CMD
+        - node
+        - -e
+        - "fetch('http://127.0.0.1:8787/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s

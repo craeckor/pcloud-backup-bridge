@@ -1,0 +1,602 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { randomBytes } from 'node:crypto';
+import { MockPCloud } from './mock-pcloud.js';
+import { createApp } from '../src/index.js';
+import { silentLogger } from '../src/util/log.js';
+
+const KEY = randomBytes(32).toString('base64');
+const TOKEN = 'bridge-secret-token';
+
+async function setup({
+  encryption = true,
+  maxUploadBytes = 0,
+  maxConcurrentRequests = 32,
+  uploadStallTimeoutMs = 0,
+  retention = {},
+} = {}) {
+  const mock = await new MockPCloud().listen();
+  const config = {
+    apiHost: `http://${mock.host}`,
+    location: 'us',
+    auth: 'test-token',
+    username: '',
+    password: '',
+    appKey: '',
+    appSecret: '',
+    backupFolder: '/Backups',
+    encryption: encryption
+      ? { enabled: true, key: KEY, passphrase: '', scrypt: { N: 1024, r: 8, p: 1 } }
+      : { enabled: false, key: '', passphrase: '', scrypt: { N: 1024, r: 8, p: 1 } },
+    server: {
+      host: '127.0.0.1',
+      port: 0,
+      apiToken: TOKEN,
+      maxUploadBytes,
+      requestTimeoutMs: 0,
+      uploadStallTimeoutMs,
+      maxConcurrentRequests,
+    },
+    cache: { metadataEntries: 5000, folderEntries: 2048 },
+    retention: { keepLast: 0, keepDays: 0, keepDaily: 0, keepWeekly: 0, keepMonthly: 0, ...retention },
+    log: { level: 'error', format: 'text' },
+    upload: { chunkSize: 64 * 1024, concurrency: 2, retries: 3 },
+  };
+
+  const realFetch = globalThis.fetch;
+  const app = createApp({ config, logger: silentLogger });
+
+  await new Promise((resolve) => app.server.listen(0, '127.0.0.1', resolve));
+  const { port } = app.server.address();
+  const base = `http://127.0.0.1:${port}`;
+
+  const api = async (path, { method = 'GET', body, headers = {}, auth = true } = {}) => {
+    const res = await realFetch(`${base}${path}`, {
+      method,
+      headers: {
+        ...(auth ? { Authorization: `Bearer ${TOKEN}` } : {}),
+        ...headers,
+      },
+      body,
+    });
+    const text = await res.text();
+    let json;
+    try {
+      json = JSON.parse(text);
+    } catch {
+      json = undefined;
+    }
+    return { status: res.status, json, text, headers: res.headers };
+  };
+
+  return {
+    mock,
+    app,
+    base,
+    api,
+    async close() {
+      await new Promise((resolve) => app.server.close(resolve));
+      await mock.close();
+    },
+  };
+}
+
+test('health endpoint is public', async () => {
+  const ctx = await setup();
+  try {
+    const res = await ctx.api('/health', { auth: false });
+    assert.equal(res.status, 200);
+    assert.equal(res.json.status, 'ok');
+    assert.equal(res.json.encryption, true);
+  } finally {
+    await ctx.close();
+  }
+});
+
+test('API requires a bearer token', async () => {
+  const ctx = await setup();
+  try {
+    const res = await ctx.api('/api/v1/backups', { auth: false });
+    assert.equal(res.status, 401);
+    assert.equal(res.json.error.code, 'unauthorized');
+
+    const wrong = await ctx.api('/api/v1/backups', { headers: { Authorization: 'Bearer nope' }, auth: false });
+    assert.equal(wrong.status, 401);
+  } finally {
+    await ctx.close();
+  }
+});
+
+test('X-API-Token header is accepted', async () => {
+  const ctx = await setup();
+  try {
+    const res = await ctx.api('/api/v1/backups', { headers: { 'X-API-Token': TOKEN }, auth: false });
+    assert.equal(res.status, 200);
+  } finally {
+    await ctx.close();
+  }
+});
+
+test('info endpoint reports account and bridge config', async () => {
+  const ctx = await setup();
+  try {
+    const res = await ctx.api('/api/v1/info');
+    assert.equal(res.status, 200);
+    assert.equal(res.json.account.email, 'test@example.com');
+    assert.equal(res.json.bridge.backupFolder, '/Backups');
+    assert.equal(res.json.bridge.encryption, true);
+    assert.equal(res.json.bridge.encryptionMode, 'raw-key');
+  } finally {
+    await ctx.close();
+  }
+});
+
+test('upload via PUT then list, download, delete', async () => {
+  const ctx = await setup();
+  try {
+    const payload = randomBytes(150 * 1024);
+
+    const up = await ctx.api('/api/v1/backups?name=db%2Fnightly.bin&source=db-01', {
+      method: 'PUT',
+      body: payload,
+      headers: { 'Content-Type': 'application/octet-stream' },
+    });
+    assert.equal(up.status, 201);
+    assert.equal(up.json.name, 'db/nightly.bin');
+    assert.equal(up.json.size, payload.length);
+    const id = up.json.id;
+
+    const list = await ctx.api('/api/v1/backups');
+    assert.equal(list.status, 200);
+    assert.equal(list.json.count, 1);
+    assert.equal(list.json.backups[0].name, 'db/nightly.bin');
+    assert.equal(list.json.backups[0].plaintextSize, payload.length);
+    assert.equal(list.json.backups[0].source, 'db-01');
+
+    const dl = await ctx.api(`/api/v1/backups/${id}`);
+    assert.equal(dl.status, 200);
+    assert.equal(dl.headers.get('x-backup-encrypted'), 'true');
+    const dlBuf = await fetch(`${ctx.base}/api/v1/backups/${id}`, {
+      headers: { Authorization: `Bearer ${TOKEN}` },
+    }).then((r) => r.arrayBuffer());
+    assert.equal(Buffer.from(dlBuf).length, payload.length);
+
+    const meta = await ctx.api(`/api/v1/backups/${id}/meta`);
+    assert.equal(meta.status, 200);
+    assert.equal(meta.json.plaintextSize, payload.length);
+
+    const verify = await ctx.api(`/api/v1/backups/${id}/verify`, { method: 'POST' });
+    assert.equal(verify.status, 200);
+    assert.equal(verify.json.ok, true);
+
+    const del = await ctx.api(`/api/v1/backups/${id}`, { method: 'DELETE' });
+    assert.equal(del.status, 200);
+    assert.equal(del.json.deleted, true);
+
+    const after = await ctx.api('/api/v1/backups');
+    assert.equal(after.json.count, 0);
+  } finally {
+    await ctx.close();
+  }
+});
+
+test('download returns byte-identical plaintext', async () => {
+  const ctx = await setup();
+  try {
+    const payload = randomBytes(300 * 1024);
+    const up = await ctx.api('/api/v1/backups?name=exact.bin', { method: 'PUT', body: payload });
+    const id = up.json.id;
+
+    const res = await fetch(`${ctx.base}/api/v1/backups/${id}`, {
+      headers: { Authorization: `Bearer ${TOKEN}` },
+    });
+    assert.equal(res.headers.get('content-length'), String(payload.length));
+    const buf = Buffer.from(await res.arrayBuffer());
+    assert.ok(buf.equals(payload));
+  } finally {
+    await ctx.close();
+  }
+});
+
+test('upload without a name is rejected', async () => {
+  const ctx = await setup();
+  try {
+    const res = await ctx.api('/api/v1/backups', { method: 'PUT', body: Buffer.from('x') });
+    assert.equal(res.status, 400);
+    assert.match(res.json.error.message, /name/i);
+  } finally {
+    await ctx.close();
+  }
+});
+
+test('path traversal in names is rejected', async () => {
+  const ctx = await setup();
+  try {
+    const res = await ctx.api('/api/v1/backups?name=..%2F..%2Fetc%2Fpasswd', {
+      method: 'PUT',
+      body: Buffer.from('x'),
+    });
+    assert.equal(res.status, 400);
+  } finally {
+    await ctx.close();
+  }
+});
+
+test('unknown route returns 404 JSON', async () => {
+  const ctx = await setup();
+  try {
+    const res = await ctx.api('/api/v1/nope');
+    assert.equal(res.status, 404);
+    assert.equal(res.json.error.code, 'not_found');
+  } finally {
+    await ctx.close();
+  }
+});
+
+test('wrong method returns 405', async () => {
+  const ctx = await setup();
+  try {
+    const res = await ctx.api('/api/v1/info', { method: 'DELETE' });
+    assert.equal(res.status, 405);
+  } finally {
+    await ctx.close();
+  }
+});
+
+test('retention plan and apply over HTTP', async () => {
+  const ctx = await setup();
+  try {
+    for (let i = 0; i < 4; i += 1) {
+      await ctx.api(`/api/v1/backups?name=db%2Fb-${i}.bin&createdAt=${encodeURIComponent(
+        new Date(Date.UTC(2026, 0, i + 1)).toISOString(),
+      )}`, { method: 'PUT', body: Buffer.from(`p${i}`) });
+    }
+
+    const plan = await ctx.api('/api/v1/retention/plan', {
+      method: 'POST',
+      body: JSON.stringify({ policy: { keepLast: 1 } }),
+      headers: { 'Content-Type': 'application/json' },
+    });
+    assert.equal(plan.status, 200);
+    assert.equal(plan.json.remove.length, 3);
+
+    const dry = await ctx.api('/api/v1/retention/apply', {
+      method: 'POST',
+      body: JSON.stringify({ policy: { keepLast: 1 }, dryRun: true }),
+      headers: { 'Content-Type': 'application/json' },
+    });
+    assert.equal(dry.json.deleted.length, 0);
+
+    const applied = await ctx.api('/api/v1/retention/apply', {
+      method: 'POST',
+      body: JSON.stringify({ policy: { keepLast: 1 } }),
+      headers: { 'Content-Type': 'application/json' },
+    });
+    assert.equal(applied.json.deleted.length, 3);
+
+    const list = await ctx.api('/api/v1/backups');
+    assert.equal(list.json.count, 1);
+    assert.equal(list.json.backups[0].name, 'db/b-3.bin');
+  } finally {
+    await ctx.close();
+  }
+});
+
+test('upload with prune=true keeps only the newest N in that directory', async () => {
+  const ctx = await setup();
+  try {
+    for (let i = 0; i < 4; i += 1) {
+      const res = await ctx.api(
+        `/api/v1/backups?name=db%2Fp-${i}.bin&prune=true&keepLast=2&createdAt=${encodeURIComponent(
+          new Date(Date.UTC(2026, 0, i + 1)).toISOString(),
+        )}`,
+        { method: 'PUT', body: Buffer.from(`p${i}`) },
+      );
+      assert.equal(res.status, 201);
+      assert.equal(res.json.pruned.directory, 'db');
+    }
+
+    const list = await ctx.api('/api/v1/backups');
+    assert.equal(list.json.count, 2);
+    assert.deepEqual(
+      list.json.backups.map((b) => b.name).sort(),
+      ['db/p-2.bin', 'db/p-3.bin'],
+    );
+  } finally {
+    await ctx.close();
+  }
+});
+
+test('upload with prune=true falls back to the configured retention defaults', async () => {
+  const ctx = await setup({ retention: { keepLast: 2 } });
+  try {
+    for (let i = 0; i < 4; i += 1) {
+      // No keepLast in the query: the policy must come from config.retention.
+      const res = await ctx.api(
+        `/api/v1/backups?name=db%2Fe-${i}.bin&prune=true&createdAt=${encodeURIComponent(
+          new Date(Date.UTC(2026, 0, i + 1)).toISOString(),
+        )}`,
+        { method: 'PUT', body: Buffer.from(`p${i}`) },
+      );
+      assert.equal(res.status, 201);
+    }
+
+    const list = await ctx.api('/api/v1/backups');
+    assert.equal(list.json.count, 2);
+    assert.deepEqual(
+      list.json.backups.map((b) => b.name).sort(),
+      ['db/e-2.bin', 'db/e-3.bin'],
+    );
+  } finally {
+    await ctx.close();
+  }
+});
+
+test('upload with prune=true and no keep policy is rejected', async () => {
+  const ctx = await setup();
+  try {
+    const res = await ctx.api('/api/v1/backups?name=db%2Fx.bin&prune=true', {
+      method: 'PUT',
+      body: Buffer.from('x'),
+    });
+    assert.equal(res.status, 400);
+    assert.match(res.json.error.message, /prune=true needs at least one keep/);
+  } finally {
+    await ctx.close();
+  }
+});
+
+test('retention apply over HTTP refuses a rule-less policy', async () => {
+  const ctx = await setup();
+  try {
+    for (let i = 0; i < 3; i += 1) {
+      await ctx.api(`/api/v1/backups?name=db%2Fr-${i}.bin`, { method: 'PUT', body: Buffer.from(`p${i}`) });
+    }
+    const res = await ctx.api('/api/v1/retention/apply', {
+      method: 'POST',
+      body: JSON.stringify({ policy: { keepLast: 0, keepDays: 0 } }),
+      headers: { 'Content-Type': 'application/json' },
+    });
+    assert.equal(res.status, 400);
+    assert.match(res.json.error.message, /no rules/);
+    // Nothing may have been deleted.
+    const list = await ctx.api('/api/v1/backups');
+    assert.equal(list.json.count, 3);
+  } finally {
+    await ctx.close();
+  }
+});
+
+test('a download is counted in the health transfer stats', async () => {
+  const ctx = await setup();
+  try {
+    const up = await ctx.api('/api/v1/backups?name=db%2Fd.bin', { method: 'PUT', body: Buffer.from('payload') });
+    await ctx.api(`/api/v1/backups/${up.json.id}`);
+    const health = await ctx.api('/health', { auth: false });
+    // Downloads were previously invisible here, so failures always read 0.
+    assert.equal(health.json.transfers.downloadsActive, 0, 'no download should still be in flight');
+    assert.equal(health.json.transfers.downloadsFailed, 0);
+  } finally {
+    await ctx.close();
+  }
+});
+
+test('folders endpoint lists the tree', async () => {
+  const ctx = await setup();
+  try {
+    await ctx.api('/api/v1/backups?name=a%2Fb%2Fc.bin', { method: 'PUT', body: Buffer.from('x') });
+    const res = await ctx.api('/api/v1/folders');
+    assert.equal(res.status, 200);
+    assert.equal(res.json.root, '/Backups');
+    assert.deepEqual(res.json.folders.map((f) => f.path).sort(), ['a', 'a/b']);
+  } finally {
+    await ctx.close();
+  }
+});
+
+test('upload limit is enforced while streaming', async () => {
+  const ctx = await setup({ maxUploadBytes: 1024 });
+  try {
+    const res = await ctx.api('/api/v1/backups?name=big.bin', {
+      method: 'PUT',
+      body: randomBytes(4096),
+    });
+    assert.equal(res.status, 413);
+    assert.equal(res.json.error.code, 'payload_too_large');
+  } finally {
+    await ctx.close();
+  }
+});
+
+test('upload under the limit succeeds', async () => {
+  const ctx = await setup({ maxUploadBytes: 1024 * 1024 });
+  try {
+    const res = await ctx.api('/api/v1/backups?name=small.bin', {
+      method: 'PUT',
+      body: randomBytes(2048),
+    });
+    assert.equal(res.status, 201);
+  } finally {
+    await ctx.close();
+  }
+});
+
+test('invalid JSON body returns 400', async () => {
+  const ctx = await setup();
+  try {
+    const res = await ctx.api('/api/v1/retention/plan', {
+      method: 'POST',
+      body: '{not json',
+      headers: { 'Content-Type': 'application/json' },
+    });
+    assert.equal(res.status, 400);
+  } finally {
+    await ctx.close();
+  }
+});
+
+test('server refuses to start without an API token', async () => {
+  const mock = await new MockPCloud().listen();
+  try {
+    const config = {
+      apiHost: `http://${mock.host}`,
+      location: 'us',
+      auth: 'test-token',
+      username: '',
+      password: '',
+      backupFolder: '/Backups',
+      encryption: { enabled: false, key: '', passphrase: '', scrypt: { N: 1024, r: 8, p: 1 } },
+      server: { host: '127.0.0.1', port: 0, apiToken: '', maxUploadBytes: 0, requestTimeoutMs: 0 },
+      retention: {},
+      log: { level: 'error', format: 'text' },
+      upload: { chunkSize: 65536, concurrency: 1, retries: 0 },
+    };
+    assert.throws(() => createApp({ config, logger: silentLogger }).server, /BRIDGE_API_TOKEN/);
+  } finally {
+    await mock.close();
+  }
+});
+
+test('health reports ok and 200 when upstream is healthy', async () => {
+  const ctx = await setup();
+  try {
+    await ctx.api('/api/v1/backups');
+    const res = await ctx.api('/health', { auth: false });
+    assert.equal(res.status, 200);
+    assert.equal(res.json.status, 'ok');
+    assert.ok(res.json.upstream.lastSuccessAt);
+  } finally {
+    await ctx.close();
+  }
+});
+
+test('health returns 503 when the pCloud credential is rejected', async () => {
+  const ctx = await setup();
+  try {
+    // Make every upstream call fail with an auth error.
+    ctx.mock.failNext = { method: 'listfolder', result: 2094, times: 99 };
+    await ctx.api('/api/v1/backups');
+    const res = await ctx.api('/health', { auth: false });
+    assert.equal(res.status, 503);
+    assert.equal(res.json.status, 'error');
+    assert.equal(res.json.upstream.authFailed, true);
+    assert.match(res.json.reasons[0], /credential/);
+  } finally {
+    await ctx.close();
+  }
+});
+
+test('health returns 200 but degraded when pCloud is unreachable', async () => {
+  const ctx = await setup();
+  try {
+    ctx.mock.failNext = { method: 'listfolder', result: 5000, times: 99 };
+    await ctx.api('/api/v1/backups');
+    const res = await ctx.api('/health', { auth: false });
+    // Degraded is transient, so it must not trigger a container restart loop.
+    assert.equal(res.status, 200);
+    assert.equal(res.json.status, 'degraded');
+    assert.equal(res.json.upstream.authFailed, false);
+  } finally {
+    await ctx.close();
+  }
+});
+
+test('health recovers to ok after a successful call', async () => {
+  const ctx = await setup();
+  try {
+    // The client retries transient failures 3 times, so 4 injected failures
+    // are needed to make one logical call actually fail.
+    ctx.mock.failNext = { method: 'listfolder', result: 5000, times: 4 };
+    await ctx.api('/api/v1/backups');
+    assert.equal((await ctx.api('/health', { auth: false })).json.status, 'degraded');
+
+    await ctx.api('/api/v1/backups');
+    const res = await ctx.api('/health', { auth: false });
+    assert.equal(res.status, 200);
+    assert.equal(res.json.status, 'ok');
+  } finally {
+    await ctx.close();
+  }
+});
+
+test('concurrent requests beyond the cap are rejected with 503', async () => {
+  const ctx = await setup({ maxConcurrentRequests: 1 });
+  try {
+    // Make the mock slow so the first request stays in flight.
+    ctx.mock.delayMs = 400;
+    ctx.mock.delayMethods = ['listfolder'];
+
+    const slow = ctx.api('/api/v1/backups');
+    await new Promise((r) => setTimeout(r, 100));
+    const probe = await ctx.api('/api/v1/backups');
+    const slowRes = await slow;
+
+    assert.equal(slowRes.status, 200);
+    assert.equal(probe.status, 503);
+    assert.equal(probe.json.error.code, 'busy');
+  } finally {
+    await ctx.close();
+  }
+});
+
+test('a client disconnecting mid-upload does not crash the bridge', async () => {
+  // Readable.from(req).pipe(meter) left the request stream's 'error' unhandled,
+  // so an ECONNRESET from an aborted upload terminated the whole process. A
+  // service that dies when a backup client gives up is unusable in production.
+  const net = await import('node:net');
+  const ctx = await setup({ encryption: false });
+  try {
+    const { port } = ctx.app.server.address();
+    const socket = net.connect(port, '127.0.0.1');
+    socket.on('error', () => {});
+    socket.write(
+      'PUT /api/v1/backups?name=abort.bin HTTP/1.1\r\n' +
+        'Host: x\r\n' +
+        `Authorization: Bearer ${TOKEN}\r\n` +
+        'Content-Length: 10485760\r\n\r\n',
+    );
+    socket.write('A'.repeat(1024));
+    await new Promise((resolve) => setTimeout(resolve, 150));
+    socket.destroy();
+
+    // Give the abort time to propagate through the upload path.
+    await new Promise((resolve) => setTimeout(resolve, 600));
+
+    // The process would already be dead if the error were unhandled; prove the
+    // server still answers.
+    const health = await ctx.api('/health', { auth: false });
+    assert.equal(health.status, 200);
+    assert.equal(health.json.status, 'ok');
+  } finally {
+    await ctx.close();
+  }
+});
+
+test('an upload that stops sending bytes is aborted, not left holding a slot', async () => {
+  // requestTimeout cannot bound this (it would also kill slow multi-GB
+  // uploads), so a stall watchdog runs instead. With one concurrency slot
+  // available, a silently stalled client used to disable the bridge forever:
+  // every subsequent request, including /health, got 503.
+  const net = await import('node:net');
+  const ctx = await setup({ encryption: false, maxConcurrentRequests: 1, uploadStallTimeoutMs: 300 });
+  try {
+    const { port } = ctx.app.server.address();
+    const socket = net.connect(port, '127.0.0.1');
+    socket.on('error', () => {});
+    socket.write(
+      'PUT /api/v1/backups?name=stalled.bin HTTP/1.1\r\n' +
+        'Host: x\r\n' +
+        `Authorization: Bearer ${TOKEN}\r\n` +
+        'Content-Length: 104857600\r\n\r\n',
+    );
+    socket.write('A'.repeat(32));
+    // Silence past the watchdog: the slot must be released.
+    await new Promise((resolve) => setTimeout(resolve, 900));
+
+    const health = await ctx.api('/health', { auth: false });
+    assert.equal(health.status, 200, 'the concurrency slot must be free again');
+    socket.destroy();
+  } finally {
+    await ctx.close();
+  }
+});

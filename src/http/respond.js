@@ -1,0 +1,83 @@
+import { AppError, badRequest, payloadTooLarge } from '../util/errors.js';
+/**
+ * Reads a request body into a Buffer with a size cap.
+ * The default cap keeps a stray large body from being buffered into memory.
+ */
+export async function readBody(req, { limit = 1024 * 1024 } = {}) {
+  const chunks = [];
+  let total = 0;
+  for await (const chunk of req) {
+    total += chunk.length;
+    if (limit > 0 && total > limit) {
+      throw payloadTooLarge(`Request body exceeds ${limit} bytes`);
+    }
+    chunks.push(chunk);
+  }
+  return Buffer.concat(chunks);
+}
+
+/** Reads and parses a JSON body. Returns {} for empty bodies. */
+export async function readJson(req, { limit = 1024 * 1024 } = {}) {
+  const buf = await readBody(req, { limit });
+  if (buf.length === 0) return {};
+  try {
+    const parsed = JSON.parse(buf.toString('utf8'));
+    if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      throw badRequest('Request body must be a JSON object');
+    }
+    return parsed;
+  } catch (err) {
+    if (err instanceof AppError) throw err;
+    throw badRequest(`Invalid JSON body: ${err.message}`);
+  }
+}
+
+const PRETTY_LIMIT = 64 * 1024;
+
+/** Sends a JSON response. */
+export function sendJson(res, status, payload, headers = {}) {
+  // Pretty printing is only cosmetic; skip it for large payloads so a big
+  // listing does not allocate a second full copy of the serialised text.
+  const compact = JSON.stringify(payload);
+  const text = compact.length <= PRETTY_LIMIT ? JSON.stringify(payload, null, 2) : compact;
+  const body = Buffer.from(`${text}\n`, 'utf8');
+  res.writeHead(status, {
+    'Content-Type': 'application/json; charset=utf-8',
+    'Content-Length': String(body.length),
+    'Cache-Control': 'no-store',
+    ...headers,
+  });
+  res.end(body);
+}
+
+/** Sends an error response derived from an AppError (or a generic 500). */
+export function sendError(res, err, logger) {
+  const appErr =
+    err instanceof AppError
+      ? err
+      : new AppError(err?.message || 'Internal error', { status: 500, code: 'internal_error' });
+
+  if (appErr.status >= 500) {
+    logger?.error('Request failed', { code: appErr.code, message: appErr.message, stack: err?.stack });
+  } else {
+    logger?.debug('Request rejected', { code: appErr.code, message: appErr.message });
+  }
+
+  if (res.headersSent) {
+    res.destroy();
+    return;
+  }
+  sendJson(res, appErr.status, appErr.toJSON());
+}
+
+/** Parses a query string into a plain object (last value wins). */
+export function parseQuery(url) {
+  const out = {};
+  for (const [k, v] of url.searchParams) out[k] = v;
+  return out;
+}
+
+export function queryBool(value, fallback = false) {
+  if (value === undefined || value === null || value === '') return fallback;
+  return ['1', 'true', 'yes', 'on'].includes(String(value).toLowerCase());
+}

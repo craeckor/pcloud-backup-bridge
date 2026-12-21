@@ -1,0 +1,40 @@
+[Unit]
+Description=pCloud backup bridge
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=pcloud-backup
+Group=pcloud-backup
+WorkingDirectory=/opt/pcloud-backup
+# Optional: the CLI also reads /opt/pcloud-backup/.env automatically because
+# WorkingDirectory is set. The leading "-" makes a missing file non-fatal.
+EnvironmentFile=-/etc/pcloud-backup/env
+# An upload of unknown size is spooled to a temp file before it is sent, because
+# pCloud rejects chunked uploads (up to 16 GiB by default). Put that spool in a
+# dedicated directory on the filesystem that has room for it, instead of the
+# private /tmp below, which lives on the root filesystem.
+StateDirectory=pcloud-backup
+Environment=TMPDIR=/var/lib/pcloud-backup
+ExecStart=/usr/bin/node /opt/pcloud-backup/bin/pcloud-backup.js serve
+Restart=on-failure
+RestartSec=5s
+
+# Hardening
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+LockPersonality=true
+RestrictNamespaces=true
+SystemCallArchitectures=native
+# StateDirectory= already grants write access; this keeps the intent explicit.
+ReadWritePaths=/var/lib/pcloud-backup
+
+[Install]
+WantedBy=multi-user.target

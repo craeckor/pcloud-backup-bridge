@@ -1,0 +1,85 @@
+/**
+ * Typed application error carrying an HTTP status and a stable machine code.
+ */
+export class AppError extends Error {
+  constructor(message, { status = 500, code = 'internal_error', details, cause } = {}) {
+    super(message, cause ? { cause } : undefined);
+    this.name = 'AppError';
+    this.status = status;
+    this.code = code;
+    if (details !== undefined) this.details = details;
+  }
+
+  toJSON() {
+    const out = { error: { code: this.code, message: this.message } };
+    if (this.details !== undefined) out.error.details = this.details;
+    return out;
+  }
+}
+
+export const badRequest = (message, details) =>
+  new AppError(message, { status: 400, code: 'bad_request', details });
+
+export const unauthorized = (message = 'Missing or invalid API token') =>
+  new AppError(message, { status: 401, code: 'unauthorized' });
+
+export const forbidden = (message = 'Forbidden') =>
+  new AppError(message, { status: 403, code: 'forbidden' });
+
+export const notFound = (message = 'Not found') =>
+  new AppError(message, { status: 404, code: 'not_found' });
+
+export const conflict = (message, details) =>
+  new AppError(message, { status: 409, code: 'conflict', details });
+
+export const payloadTooLarge = (message = 'Payload too large') =>
+  new AppError(message, { status: 413, code: 'payload_too_large' });
+
+export const upstreamError = (message, details) =>
+  new AppError(message, { status: 502, code: 'upstream_error', details });
+
+export const notImplemented = (message) =>
+  new AppError(message, { status: 501, code: 'not_implemented' });
+
+/**
+ * Maps a pCloud API error payload onto an AppError.
+ * pCloud returns `{ result: <code>, error: "<message>" }` for failures.
+ *
+ * Auth-related codes, verified against the live API:
+ *   1000 - "Log in required."        no credential supplied
+ *   2000 - "Log in failed."          legacy `auth` token rejected
+ *   2094 - "Invalid 'access_token'." OAuth bearer token rejected/expired
+ */
+export function fromPCloud(payload, method) {
+  const code = payload?.result;
+  const message = payload?.error || `pCloud method ${method} failed with result ${code}`;
+
+  // These mean the *upstream* pCloud credential was rejected, which is a
+  // different failure from a bad BRIDGE_API_TOKEN. Surface it distinctly so
+  // operators do not chase the wrong credential.
+  if (code === 1000 || code === 2000 || code === 2094) {
+    return new AppError(
+      `pCloud rejected the configured credential (${message}). ` +
+        'The PCLOUD_AUTH token has expired or been revoked; obtain a new one with ' +
+        '`pcloud-backup login` and restart the bridge.',
+      {
+        status: 502,
+        code: 'pcloud_auth_failed',
+        details: { method, result: code, upstream: true },
+      },
+    );
+  }
+
+  let status = 502;
+  if (code === 2003) status = 403;
+  else if (code === 2009 || code === 2005) status = 404;
+  else if (code === 2004) status = 409;
+  else if (code === 2008) status = 507;
+  else if (code === 4000) status = 429;
+
+  return new AppError(message, {
+    status,
+    code: `pcloud_${code}`,
+    details: { method, result: code },
+  });
+}

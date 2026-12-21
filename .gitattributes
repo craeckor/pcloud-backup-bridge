@@ -1,0 +1,19 @@
+# Line endings are a correctness issue in this repo, not a style preference.
+#
+# The shell scripts are deployed to Linux hosts. A CRLF shebang makes the
+# kernel look for an interpreter literally named "bash\r", and a CRLF anywhere
+# else produces "$'\r': command not found" or silently corrupts `set -euo
+# pipefail` into a broken option list. Both have already happened once.
+#
+# `*.sh text eol=lf` keeps working-tree files LF on every platform, including a
+# Windows checkout, so an edit-and-commit from Windows cannot break them.
+* text=auto
+
+*.sh   text eol=lf
+*.env  text eol=lf
+.env*  text eol=lf
+
+# Windows-only helpers stay native.
+*.bat  text eol=crlf
+*.cmd  text eol=crlf
+*.ps1  text eol=crlf

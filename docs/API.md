@@ -1,0 +1,565 @@
+# Module and function reference
+
+Every exported symbol, its contract, and the gotchas that are not obvious from
+the signature. Use this when you need to call something, not when you need to
+understand the whole system (see [ARCHITECTURE.md](ARCHITECTURE.md) for that).
+
+All paths are relative to the repository root. Everything is ES modules.
+
+- [src/index.js — wiring](#srcindexjs--wiring)
+- [src/config.js](#srcconfigjs)
+- [src/crypto/container.js](#srccryptocontainerjs)
+- [src/pcloud/client.js](#srcpcloudclientjs)
+- [src/pcloud/oauth.js](#srcpcloudoauthjs)
+- [src/store/backup-store.js](#srcstorebackup-storejs)
+- [src/store/metadata-cache.js](#srcstoremetadata-cachejs)
+- [src/http/server.js](#srchttpserverjs)
+- [src/http/router.js](#srchttprouterjs)
+- [src/http/respond.js](#srchttprespondjs)
+- [src/http/auth.js](#srchttpauthjs)
+- [src/util/*](#srcutil)
+- [bin/pcloud-backup.js](#binpcloud-backupjs)
+
+---
+
+## src/index.js — wiring
+
+### `createApp({ config?, logger?, fetchImpl? })`
+
+Builds the whole object graph. The single place objects are constructed.
+
+```js
+import { createApp } from './src/index.js';
+const { config, logger, client, store, health, server } = createApp();
+```
+
+| Returned | Type | Notes |
+| --- | --- | --- |
+| `config` | object | from `loadConfig()` unless injected |
+| `logger` | Logger | `createLogger(config.log)` unless injected |
+| `client` | `PCloudClient` | |
+| `store` | `BackupStore` | |
+| `health` | `HealthMonitor` | shared by client and store |
+| `server` | `http.Server` | **getter**, lazily built |
+
+**Gotcha:** `server` is a getter. Accessing it constructs the HTTP server, which
+throws if `BRIDGE_API_TOKEN` is unset. CLI commands that never listen must not
+touch it — that is why it is lazy.
+
+Pass `fetchImpl` to redirect every pCloud request (used by tests to point at a
+mock).
+
+---
+
+## src/config.js
+
+### `loadConfig(env?, { requireCredentials? })`
+
+Reads configuration from an env object (default `process.env`) and validates it.
+Throws `AppError` with `code: 'invalid_config'`.
+
+`requireCredentials: false` skips the "some pCloud credential must exist" check.
+Only `login` and `login-manual` use it, because they exist to *obtain* a
+credential.
+
+Returns a frozen-shape object:
+
+```
+{
+  apiHost, scheme, location,
+  auth, username, password, appKey, appSecret,
+  backupFolder,
+  encryption: { enabled, key, passphrase, scrypt: { N, r, p } },
+  server:  { host, port, apiToken, maxUploadBytes, requestTimeoutMs,
+             maxConcurrentRequests, uploadStallTimeoutMs },
+  cache:   { metadataEntries, folderEntries },
+  health:  { staleAfterMs },
+  retention:{ keepLast, keepDays, keepDaily, keepWeekly, keepMonthly },
+  log:     { level, format },
+  upload:  { chunkSize, concurrency, retries }
+}
+```
+
+**`scheme`** exists because `PCLOUD_API_HOST` may carry `http://` (local proxies,
+tests). `apiHost` is stored without the scheme and re-prefixed where needed.
+
+### `loadDotEnv({ path?, required? })`
+
+Loads a `.env` file into `process.env` **without overwriting existing
+variables**, so a real environment variable always wins over the file.
+
+Returns `{ loaded, path, keys }` where `keys` lists what was actually applied.
+
+### `parseDotEnv(text)`
+
+Pure parser. Supports `KEY=value`, `export KEY=value`, `#` comments, blank lines,
+single and double quotes, and `\n \r \t \\` escapes inside double quotes. A `#`
+in an unquoted value starts a comment only when preceded by whitespace, so
+`KEY=abc#def` keeps the hash.
+
+### `LOCATION_HOSTS`
+
+`{ us: 'api.pcloud.com', eu: 'eapi.pcloud.com' }`. Used when `PCLOUD_LOCATION` is
+set but `PCLOUD_API_HOST` is not.
+
+---
+
+## src/crypto/container.js
+
+Constants exported for tests and for `containerSize`: `MAGIC`, `VERSION`,
+`ALGORITHM`, `TAG_LENGTH`, `NONCE_LENGTH`, `SALT_LENGTH`, `BASE_NONCE_LENGTH`,
+`DEFAULT_CHUNK_SIZE`, `MIN_CHUNK_SIZE`, `MAX_CHUNK_SIZE`, `END_FRAME_LENGTH`.
+
+### `encryptStream(source, options) → Readable`
+
+Wraps a plaintext stream into a PCBK container stream.
+
+```js
+const out = encryptStream(plaintext, {
+  rawKey: Buffer.from(keyB64, 'base64'),
+  metadata: { name, createdAt, size, source, note },
+  chunkSize: 4 << 20,
+  encryptedAt: new Date().toISOString(),
+});
+```
+
+Options: `rawKey` (Buffer or base64 string) **or** `passphrase`; `metadata`
+(JSON-serialisable, ends up encrypted); `chunkSize`; `scrypt` (`{N,r,p}`, only for
+passphrase mode); `encryptedAt`.
+
+**Gotchas**
+
+- `metadata` must be *byte-identical* in content to what you pass to
+  `containerSize`, including `encryptedAt`. Pass the same explicit `encryptedAt`
+  to both or the sizes will differ.
+- The stream emits `Buffer`s only. A source emitting strings throws
+  `CryptoError`.
+
+### `containerSize({ plaintextSize, metadata?, chunkSize?, encryptedAt? }) → number`
+
+Exact ciphertext length for a known plaintext size.
+
+**This must stay exact.** pCloud rejects chunked uploads, so this value becomes
+the `Content-Length`. `test/container.test.js` asserts it against real output
+across chunk boundaries.
+
+### `decryptStream(source, { rawKey?, passphrase? }) → Readable & { result }`
+
+Returns a plaintext stream. The returned stream carries a `result` promise:
+
+```js
+const stream = decryptStream(remote);
+for await (const chunk of stream) out.write(chunk);
+const { metadata, size, sha256 } = await stream.result; // authenticated
+```
+
+**Gotcha:** `result` always settles, including on stream error or early destroy,
+so awaiting it never hangs. It only *resolves* after the terminator's size and
+sha256 both match.
+
+### `readContainerHeader(buf)` / `readContainerMetadata(buf, opts)` / `readContainerFooter(tail, header, opts)`
+
+Partial reads used to recover plaintext metadata without downloading the body.
+`readContainerMetadata` needs at least the full header; `readContainerFooter`
+needs at least the last `END_FRAME_LENGTH` bytes.
+
+`readContainerFooter` returns `{ size, sha256 }` — the authoritative plaintext
+size and checksum.
+
+### `looksEncrypted(buf) → boolean`
+
+True if `buf` starts with `PCBK`. Used to distinguish encrypted objects from
+plaintext in unencrypted mode.
+
+### `deriveKey({ rawKey, passphrase, salt, scrypt }) → Promise<Buffer>`
+
+32-byte AES key. Raw key is used as-is; a passphrase is run through scrypt with
+the per-file salt and header N/r/p.
+
+### `encryptBuffer` / `decryptBuffer`
+
+Convenience wrappers for Buffers. `decryptBuffer` returns
+`{ plaintext, metadata, size, sha256 }`.
+
+### `CryptoError`
+
+`AppError` subclass with `status: 422`, `code: 'decryption_failed'`.
+
+---
+
+## src/pcloud/client.js
+
+### `new PCloudClient({ apiHost, auth?, username?, password?, logger?, fetchImpl?, retryBaseDelayMs?, health? })`
+
+**`_tokenParam`**: if `auth` is given it is an OAuth token → `access_token=`.
+Otherwise the client logs in with user/password via `getauth` and switches to
+`auth=`. This is not cosmetic: sending an OAuth token as `auth` returns result
+`2000`.
+
+`apiHost` may include a scheme (`http://…`), which is how tests point it at a
+mock. `scheme` defaults to `https`.
+
+`retryBaseDelayMs` (default 500) makes retry tests deterministic.
+
+### `call(method, params?, { auth?, retries?, timeoutMs? }) → Promise<payload>`
+
+GETs `/{method}?{params}` and returns the parsed JSON when `result === 0`.
+
+- Retries network errors, HTTP 5xx and result `4000` (rate limit), backing off
+  `min(base * 2^(n-1), 8000)`.
+- **Never retries** `pcloud_auth_failed` — retrying an expired token only delays
+  the real error.
+- Records success/failure on `health`.
+
+### Thin wrappers
+
+`userinfo()`, `getApiServer()`, `listFolder(folderid, {recursive, nofiles})`,
+`createFolder`, `createFolderIfNotExists`, `deleteFolderRecursive`,
+`deleteFile`, `stat`, `checksumFile`, `getFileLink`,
+`listRevisions`.
+
+### `uploadFile({ folderid, filename, body, size, mtime?, renameIfExists?, progressHash?, timeoutMs? })`
+
+Multipart upload.
+
+**`size` is mandatory.** Without it the method throws rather than sending a
+chunked body, because pCloud answers those with HTTP 501. The computed
+`Content-Length` includes the multipart preamble, file header and epilogue.
+
+`timeoutMs` defaults to `0` (no timeout) — uploads may legitimately take a long
+time.
+
+### `downloadFile(fileid, { headersTimeoutMs? }) → { stream, contentLength, url }`
+
+Resolves a link, then GETs it. Returns a **web** `ReadableStream`; callers wrap it
+with `Readable.fromWeb`.
+
+`headersTimeoutMs` (default 120 s) aborts only the wait for response headers. It
+deliberately does **not** bound the body: pCloud throttles per connection
+(~10 MiB/s), so a 1 GiB object legitimately takes minutes to download and a
+body-level deadline would abort a transfer that is working correctly.
+
+### `ReadableStreamFrom(iterable) → ReadableStream` *(exported for tests)*
+
+**The most important implementation detail in the repository.** Uses `pull()`,
+not `start()`.
+
+`start()` runs the generator to completion, enqueueing the entire body into the
+stream's internal queue and ignoring backpressure — that buffers the whole upload
+in RAM. `pull()` is only called when the consumer wants more data, so the source
+is read at the rate the network absorbs it. Measured: 236 MiB vs 118 MiB peak for
+a 201 MiB upload. `test/backpressure.test.js` exists solely to pin this.
+
+`cancel()` calls `iterator.return()` so sources release file handles and temp
+files.
+
+---
+
+## src/pcloud/oauth.js
+
+### `authorizeUrl({ clientId, redirectUri?, responseType?, state? })`
+
+Builds `https://my.pcloud.com/oauth2/authorize?...`. `responseType` defaults to
+`'code'`.
+
+### `runCodeFlow({ clientId, clientSecret, port?, host?, state?, timeoutMs?, onUrl? })`
+
+Starts a temporary listener, prints the URL, waits for the redirect, exchanges
+the code. Convenient on a workstation; useless on a remote server.
+
+Returns `{ accessToken, uid, hostname, locationId }`. The listener closes on
+**every** terminal path (success, error, timeout, state mismatch) and the timeout
+timer is `unref()`'d.
+
+### `runManualCodeFlow({ clientId, clientSecret, redirectUri?, state?, code?, prompt?, onUrl? })`
+
+No listener at all. The user registers `http://localhost` as the app's redirect
+URI, approves in their own browser, and pastes the resulting URL back.
+
+`redirectUri` defaults to `'http://localhost'` — **exactly** that. pCloud rejects
+`http://localhost/` (trailing slash) and `http://localhost:8080` (port).
+
+**State handling:** state is only validated when *this invocation* produced the
+URL. Passing `code` up front means there is no prior state to compare against, so
+validation is skipped — otherwise `--code` could never work.
+
+### `parseRedirectInput(input) → { code, state, hostname, locationId }`
+
+Extremely forgiving, because the browser cannot load `http://localhost` on a
+remote box and the user is left with whatever is in the address bar. Accepts:
+
+- a full URL `http://localhost/?code=…&state=…`
+- a bare query string `code=…&state=…`
+- a bare code `AbC123`
+- anything wrapped in quotes or whitespace
+
+Surfaces `error=` responses and explains a missing `code` rather than failing
+opaquely.
+
+### `exchangeCode({ clientId, clientSecret, code, apiHost? })`
+
+Posts the code to `https://{apiHost}/oauth2_token`. `apiHost` is a *trusted*,
+caller-supplied value (normally `config.apiHost`, from `PCLOUD_API_HOST`); it is
+honoured verbatim apart from stripping a scheme. Anything that originates from
+the OAuth redirect must be passed through `normaliseApiHost()` first, which
+allows only `api.pcloud.com` and `eapi.pcloud.com` — that request carries
+`client_secret`, so an unvalidated redirect host is an exfiltration path.
+
+Returns the raw token payload including `access_token`, `uid`, `hostname`,
+`locationid`.
+
+### `normaliseApiHost(hostname)` *(exported)*
+
+Maps the redirect's `hostname` parameter onto the allowlist, falling back to
+`api.pcloud.com`. Applied inside both flow functions when no `apiHost` was
+supplied. Do not apply it to a trusted operator-configured host.
+
+---
+
+## src/store/backup-store.js
+
+### `new BackupStore({ client, backupFolder, encryption, logger?, cache?, chunkSize?, folderCacheSize?, health? })`
+
+`encryption` is `{ enabled, key, passphrase, scrypt }`. `key` is base64; when
+present it wins over `passphrase`.
+
+`_folderIds` is a bounded LRU (`folderCacheSize`, default 2048). A long-running
+bridge must not keep one entry per folder it has ever touched.
+
+### `upload({ name, body, size?, source?, note?, createdAt?, overwrite?, maxBytes?, onProgress? })`
+
+The core write path.
+
+- `name` is normalised; `/` creates folders.
+- `size` is the **plaintext** size. Omit it and the store spools to a temp file
+  first to learn it (correct, but needs disk equal to the backup).
+- `overwrite: false` throws `conflict` when the name exists.
+- `onProgress({ phase, bytes, total, elapsedMs })` is called as bytes are
+  consumed. A **throwing** callback is swallowed — a broken progress reporter must
+  never fail an upload.
+- `maxBytes` aborts mid-stream with `payloadTooLarge`.
+
+Returns `{ id, name, size, sha256, createdAt, encrypted, uploadedBytes, durationMs, replaced }`
+where `sha256` is the **plaintext** digest.
+
+### `list({ prefix?, recursive?, withMetadata? })`
+
+Lists backups under the backup folder. With encryption enabled and
+`withMetadata`, each entry is enriched from the decrypted container header
+(`plaintextSize`, `sha256`, `createdAt`, `source`, `note`, `encryptedAt`). A
+header that cannot be read yields `metadataError` on that entry instead of failing
+the whole listing.
+
+Sorted by name. Single-pass tree walk — the listing is not duplicated in memory.
+
+### `open(fileid) → { stream, result?, metadata }`
+
+Opens a backup for reading. In encrypted mode `stream` is already plaintext and
+`result` is the settling promise. `metadata.size` is the plaintext size, resolved
+via `readMetadata` (cached), so the HTTP layer can send `Content-Length`.
+
+### `verify(fileid) → { id, ok, size, sha256, encrypted }`
+
+Reads and decrypts the whole object. Success means every GCM tag validated and
+the terminator's size and sha256 matched. For unencrypted objects it reports the
+byte count and `sha256: null`.
+
+### `remove(fileid)` / `ensureFolder(path)` / `rootFolderId()` / `folderForName(name)`
+
+`ensureFolder` creates missing path segments via the idempotent
+`createfolderifnotexists` and caches each resolved segment.
+
+### `planRetention(policy, { prefix?, includeUnreadable? })` / `applyRetention(policy, { prefix?, dryRun?, includeUnreadable? })`
+
+See [ARCHITECTURE.md#retention-model](ARCHITECTURE.md#retention-model).
+
+`includeUnreadable` also considers objects whose metadata could not be decrypted
+(a corrupt or foreign object in the folder). Without it those are left in place,
+because a backup that cannot be read is not automatically a backup that should
+be deleted — it may be the only surviving copy, and the operator should decide
+deliberately. The retention plan reports them separately as `unreadable[]`.
+
+`planRetention` groups by directory, sorts newest-first, applies
+`selectByPolicy`, and returns `{ policy, total, keep, remove[], unreadable[] }`
+**without mutating anything**. `applyRetention` deletes in a bounded parallel
+pool (`metadataConcurrency`), collecting `deleted[]` and `failed[]` so one
+failure does not abort the run.
+
+### `selectByPolicy(sortedNewestFirst, policy)` *(exported)*
+
+Returns a `Set` of items to keep. Rules are a **union** — kept if any matches.
+`keepDays` is measured from the newest backup, not from `Date.now()`: a schedule
+that silently stopped producing backups for longer than the window would
+otherwise make every remaining object look expired. The day/week/month buckets
+take the newest item in each of the N most recent buckets.
+
+### `isoWeekKey(date)` *(exported)*
+
+ISO-8601 week, e.g. `"2026-W48"`. Stable across year boundaries; there is a test
+for exactly that.
+
+---
+
+## src/store/metadata-cache.js
+
+### `new MetadataCache({ max? })`
+
+LRU keyed by `fileid:hash`. Prevents re-downloading container headers on every
+listing. `get`/`set`/`delete`/`clear`, plus a `size` getter for assertions.
+
+`delete(fileid)` removes **all** hashes for that file. `max` defaults to 5000.
+
+---
+
+## src/http/server.js
+
+### `createBridgeServer({ store, config, logger, health }) → http.Server`
+
+Throws if `config.server.apiToken` is empty — an unauthenticated bridge would
+expose every backup.
+
+Behaviour worth knowing:
+
+- **`/health` is public** and bypasses auth, so health checks work without a
+  token.
+- **Concurrency cap**: over `BRIDGE_MAX_CONCURRENT_REQUESTS` returns `503` with
+  `Retry-After: 1` rather than queueing.
+- **Health status → HTTP code**: `ok`/`degraded` → 200, `error` → 503.
+- A handler returning `null` means "I wrote the response myself".
+- A handler returning `{ status, body }` sets the status code; any other object
+  is sent as `200`.
+
+`headersTimeout` 60 s, `keepAliveTimeout` 65 s. `requestTimeout` is `0` by
+default (large uploads must not be cut off).
+
+---
+
+## src/http/router.js
+
+### `Router` — `add/get/post/put/delete/match(method, pathname)`
+
+Minimal path router with `:param` segments. `match` returns
+`{ route, params }`, `null` when nothing matches the path, and throws a `405`
+`AppError` when the path matches but the method does not.
+
+### `buildRouter({ store, config, logger, startedAt, health })`
+
+Registers every route. Handlers receive `{ req, res, url, params }`.
+
+**Upload handler (`PUT`/`POST /api/v1/backups`)** reads `Content-Length` to size
+the upload; when absent the store spools to a temp file. Supports `prune=true`
+plus `keep*` query values, which run retention on the uploaded file's directory
+and add a `pruned` block to the response.
+
+**Download handler (`GET /api/v1/backups/:id`)** streams the plaintext itself and
+returns `null`. It honours `drain` and aborts if the client disconnects, so a
+vanished client cannot leak the reader.
+
+### `mergePolicy(defaults, override)` *(exported)*
+
+Merges a request policy over configured defaults, per field, validating each is a
+non-negative integer. Defaults supply any field the request omits, which is why
+`prune=true` works with only `BACKUP_KEEP_LAST` set.
+
+---
+
+## src/http/respond.js
+
+### `readBody(req, { limit? })` / `readJson(req, { limit? })`
+
+Buffered body read with a size cap (default 1 MiB). `readJson` returns `{}` for
+an empty body, and rejects non-object JSON and arrays.
+
+### `sendJson(res, status, payload, headers?)`
+
+Serialises and sends. **Pretty-prints only under 64 KiB** so a large listing is
+not serialised twice.
+
+### `sendError(res, err, logger)`
+
+Logs 5xx at error and 4xx at debug, then sends `AppError.toJSON()`. If headers
+were already sent it destroys the response instead of writing a second body.
+
+### `parseQuery(url)` / `queryBool(value, fallback?)`
+
+Query parsing. `queryBool` accepts `1/true/yes/on`.
+
+---
+
+## src/http/auth.js
+
+### `createAuth({ token, logger }) → (req) => void`
+
+Constant-time bearer check against a SHA-256 digest. Accepts
+`Authorization: Bearer <t>` or `X-API-Token: <t>`. Throws `unauthorized` (401).
+
+---
+
+## src/util/
+
+### `src/util/errors.js`
+
+`AppError(message, { status, code, details, cause })` with a `toJSON()` that emits
+`{ error: { code, message, details? } }`.
+
+Helpers: `badRequest`, `unauthorized`, `forbidden`, `notFound`, `conflict`,
+`payloadTooLarge`, `upstreamError`, `notImplemented`.
+
+`fromPCloud(payload, method)` maps pCloud result codes. **`1000`, `2000` and
+`2094` all mean the upstream credential was rejected** → `pcloud_auth_failed`,
+status 502, not retried. Others: `2003`→403, `2005`/`2009`→404, `2004`→409,
+`2008`→507, `4000`→429.
+
+### `src/util/health.js`
+
+`HealthMonitor` — see [ARCHITECTURE.md#health-model](ARCHITECTURE.md#health-model).
+Feed it with `recordSuccess(method)` / `recordFailure(err, method)`; bracket
+transfers with `beginTransfer(kind)` / `endTransfer(kind, ok)`. Read with
+`evaluate() → { status, reasons }` or `snapshot()` for the full payload.
+
+`transfer` counters never go negative (`Math.max(0, …)`) because a failure and a
+cleanup can both fire.
+
+### `src/util/progress.js`
+
+`createProgressReporter({ stream?, intervalMs? }) → { onProgress, done, enabled }`.
+TTY-only, throttled (200 ms default), redraws one line on stderr and clears it in
+`done()`. `formatDuration(seconds)` renders `45s`, `2m05s`, `1h30m`, or `--`.
+
+### `src/util/bytes.js`
+
+`formatBytes(n)` → `1.50 MiB`. `normaliseName(name)` → rejects `..` segments, NUL
+bytes, empty names and names over 900 bytes; strips leading slashes and collapses
+`//`.
+
+### `src/util/log.js`
+
+`createLogger({ level, format, stream? })` — `text` or `json` lines, with
+`child(base)` for component tags. `silentLogger` for tests.
+
+---
+
+## bin/pcloud-backup.js
+
+Not importable — it is a script. Documented here so agents know what exists.
+
+Commands: `serve`, `info`, `check`, `list`, `upload`, `download`, `delete`,
+`verify`, `revisions`, `retention`, `keygen`, `login`, `login-manual`, `token`,
+`help`.
+
+Global flags: `--json`, `--env <path>`, `--no-progress`, `--verbose`.
+
+**Order of operations in `main()`** matters:
+
+1. `keygen` and `help` return **before** `.env` loading and config validation, so
+   they work on a bare machine.
+2. `.env` is loaded (real env vars win).
+3. `loadConfig(..., { requireCredentials: !(login|login-manual) })`.
+4. `serve` starts listening and installs SIGINT/SIGTERM handlers.
+5. Everything else builds the app and switches on the command.
+
+`out(flags, payload, humanText)` is the `--json` switch — use it for every
+command so machine-readable output stays consistent.
+
+`num(value, fallback)` parses a numeric flag, treating a bare `--flag` (parsed as
+`true`) as "not supplied" and falling back to the config default.

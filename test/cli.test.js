@@ -1,0 +1,355 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { randomBytes } from 'node:crypto';
+import { existsSync } from 'node:fs';
+import { join } from 'node:path';
+import { startCliHarness } from './cli-harness.js';
+
+test('CLI: keygen prints a 32 byte base64 key', async () => {
+  const h = await startCliHarness();
+  try {
+    const res = await h.run(['keygen']);
+    assert.equal(res.code, 0);
+    const match = /PCLOUD_ENCRYPTION_KEY=(\S+)/.exec(res.stdout);
+    assert.ok(match);
+    assert.equal(Buffer.from(match[1], 'base64').length, 32);
+  } finally {
+    await h.close();
+  }
+});
+
+test('CLI: info reports the account', async () => {
+  const h = await startCliHarness();
+  try {
+    const res = await h.run(['info']);
+    assert.equal(res.code, 0, res.stderr);
+    assert.match(res.stdout, /test@example\.com/);
+    assert.match(res.stdout, /raw-key/);
+  } finally {
+    await h.close();
+  }
+});
+
+test('CLI: check validates connectivity', async () => {
+  const h = await startCliHarness();
+  try {
+    const res = await h.run(['check']);
+    assert.equal(res.code, 0, res.stderr);
+    assert.match(res.stdout, /OK/);
+  } finally {
+    await h.close();
+  }
+});
+
+test('CLI: upload, list, download, verify, delete', async () => {
+  const h = await startCliHarness();
+  try {
+    const payload = randomBytes(120 * 1024);
+    const src = await h.write('source.bin', payload);
+
+    const up = await h.run(['upload', src, '--name', 'db/nightly.bin', '--source', 'db-01', '--json']);
+    assert.equal(up.code, 0, up.stderr);
+    const uploaded = JSON.parse(up.stdout);
+    assert.equal(uploaded.name, 'db/nightly.bin');
+    assert.equal(uploaded.size, payload.length);
+    assert.equal(uploaded.encrypted, true);
+
+    const list = await h.run(['list', '--json']);
+    assert.equal(list.code, 0, list.stderr);
+    const listed = JSON.parse(list.stdout);
+    assert.equal(listed.count, 1);
+    assert.equal(listed.backups[0].name, 'db/nightly.bin');
+    assert.equal(listed.backups[0].source, 'db-01');
+
+    const dest = `${h.dir}/restored.bin`;
+    const dl = await h.run(['download', String(uploaded.id), dest, '--json']);
+    assert.equal(dl.code, 0, dl.stderr);
+    const restored = await h.read('restored.bin');
+    assert.ok(restored.equals(payload));
+
+    const verify = await h.run(['verify', String(uploaded.id), '--json']);
+    assert.equal(verify.code, 0, verify.stderr);
+    assert.equal(JSON.parse(verify.stdout).ok, true);
+
+    const del = await h.run(['delete', String(uploaded.id), '--json']);
+    assert.equal(del.code, 0, del.stderr);
+    assert.equal(JSON.parse(del.stdout).deleted, true);
+
+    const after = await h.run(['list', '--json']);
+    assert.equal(JSON.parse(after.stdout).count, 0);
+  } finally {
+    await h.close();
+  }
+});
+
+test('CLI: retention dry run then apply', async () => {
+  const h = await startCliHarness();
+  try {
+    for (let i = 0; i < 4; i += 1) {
+      const src = await h.write(`b${i}.bin`, Buffer.from(`payload-${i}`));
+      const res = await h.run([
+        'upload',
+        src,
+        '--name',
+        `db/b-${i}.bin`,
+        '--created-at',
+        new Date(Date.UTC(2026, 0, i + 1)).toISOString(),
+        '--json',
+      ]);
+      assert.equal(res.code, 0, res.stderr);
+    }
+
+    const dry = await h.run(['retention', '--keep-last', '1', '--dry-run', '--json']);
+    assert.equal(dry.code, 0, dry.stderr);
+    const dryJson = JSON.parse(dry.stdout);
+    assert.equal(dryJson.remove.length, 3);
+    assert.equal(dryJson.deleted.length, 0);
+
+    const apply = await h.run(['retention', '--keep-last', '1', '--json']);
+    assert.equal(apply.code, 0, apply.stderr);
+    assert.equal(JSON.parse(apply.stdout).deleted.length, 3);
+
+    const list = await h.run(['list', '--json']);
+    const listed = JSON.parse(list.stdout);
+    assert.equal(listed.count, 1);
+    assert.equal(listed.backups[0].name, 'db/b-3.bin');
+  } finally {
+    await h.close();
+  }
+});
+
+test('CLI: upload --prune keeps only the newest N in the same directory', async () => {
+  const h = await startCliHarness();
+  try {
+    let last;
+    for (let i = 0; i < 4; i += 1) {
+      const src = await h.write(`p${i}.bin`, Buffer.from(`payload-${i}`));
+      const res = await h.run([
+        'upload',
+        src,
+        '--name',
+        `db/p-${i}.bin`,
+        '--created-at',
+        new Date(Date.UTC(2026, 0, i + 1)).toISOString(),
+        '--prune',
+        '--keep-last',
+        '2',
+        '--json',
+      ]);
+      assert.equal(res.code, 0, res.stderr);
+      last = JSON.parse(res.stdout);
+    }
+
+    // The JSON result reports what the prune removed.
+    assert.equal(last.pruned.directory, 'db');
+    assert.equal(last.pruned.keep, 2);
+    assert.deepEqual(last.pruned.deleted.map((d) => d.name), ['db/p-1.bin']);
+
+    const list = await h.run(['list', '--json']);
+    const listed = JSON.parse(list.stdout);
+    assert.equal(listed.count, 2);
+    assert.deepEqual(
+      listed.backups.map((b) => b.name).sort(),
+      ['db/p-2.bin', 'db/p-3.bin'],
+    );
+  } finally {
+    await h.close();
+  }
+});
+
+test('CLI: upload --prune only touches its own directory', async () => {
+  const h = await startCliHarness();
+  try {
+    const web = await h.write('w.bin', Buffer.from('web'));
+    assert.equal((await h.run(['upload', web, '--name', 'web/w-0.bin', '--json'])).code, 0);
+
+    for (let i = 0; i < 3; i += 1) {
+      const src = await h.write(`d${i}.bin`, Buffer.from(`db-${i}`));
+      const res = await h.run([
+        'upload',
+        src,
+        '--name',
+        `db/d-${i}.bin`,
+        '--created-at',
+        new Date(Date.UTC(2026, 0, i + 1)).toISOString(),
+        '--prune',
+        '--keep-last',
+        '1',
+        '--json',
+      ]);
+      assert.equal(res.code, 0, res.stderr);
+    }
+
+    const listed = JSON.parse((await h.run(['list', '--json'])).stdout);
+    assert.deepEqual(
+      listed.backups.map((b) => b.name).sort(),
+      ['db/d-2.bin', 'web/w-0.bin'],
+    );
+  } finally {
+    await h.close();
+  }
+});
+
+test('CLI: upload --prune falls back to BACKUP_KEEP_* env defaults', async () => {
+  const h = await startCliHarness({ env: { BACKUP_KEEP_LAST: '2' } });
+  try {
+    for (let i = 0; i < 4; i += 1) {
+      const src = await h.write(`e${i}.bin`, Buffer.from(`payload-${i}`));
+      // No --keep-last here: the policy must come from the environment.
+      const res = await h.run([
+        'upload',
+        src,
+        '--name',
+        `db/e-${i}.bin`,
+        '--created-at',
+        new Date(Date.UTC(2026, 0, i + 1)).toISOString(),
+        '--prune',
+        '--json',
+      ]);
+      assert.equal(res.code, 0, res.stderr);
+    }
+
+    const listed = JSON.parse((await h.run(['list', '--json'])).stdout);
+    assert.equal(listed.count, 2);
+    assert.deepEqual(
+      listed.backups.map((b) => b.name).sort(),
+      ['db/e-2.bin', 'db/e-3.bin'],
+    );
+  } finally {
+    await h.close();
+  }
+});
+
+test('CLI: an explicit --keep-last overrides BACKUP_KEEP_LAST', async () => {
+  const h = await startCliHarness({ env: { BACKUP_KEEP_LAST: '5' } });
+  try {
+    for (let i = 0; i < 4; i += 1) {
+      const src = await h.write(`o${i}.bin`, Buffer.from(`payload-${i}`));
+      const res = await h.run([
+        'upload',
+        src,
+        '--name',
+        `db/o-${i}.bin`,
+        '--created-at',
+        new Date(Date.UTC(2026, 0, i + 1)).toISOString(),
+        '--prune',
+        '--keep-last',
+        '1',
+        '--json',
+      ]);
+      assert.equal(res.code, 0, res.stderr);
+    }
+
+    const listed = JSON.parse((await h.run(['list', '--json'])).stdout);
+    assert.equal(listed.count, 1);
+    assert.equal(listed.backups[0].name, 'db/o-3.bin');
+  } finally {
+    await h.close();
+  }
+});
+
+test('CLI: upload --prune without a keep policy is rejected', async () => {
+  const h = await startCliHarness();
+  try {
+    const src = await h.write('x.bin', Buffer.from('x'));
+    const res = await h.run(['upload', src, '--name', 'db/x.bin', '--prune']);
+    assert.notEqual(res.code, 0);
+    assert.match(res.stderr, /--prune needs at least one --keep-/);
+  } finally {
+    await h.close();
+  }
+});
+
+test('CLI: --key=value allows a value that starts with dashes', async () => {
+  const h = await startCliHarness();
+  try {
+    const src = await h.write('weird.bin', Buffer.from('payload'));
+    // Without --name=..., the value "--dashy" would be parsed as a flag.
+    const res = await h.run(['upload', src, '--name=--dashy.bin', '--json']);
+    assert.equal(res.code, 0, res.stderr);
+    assert.equal(JSON.parse(res.stdout).name, '--dashy.bin');
+
+    const listed = JSON.parse((await h.run(['list', '--json'])).stdout);
+    assert.equal(listed.backups[0].name, '--dashy.bin');
+  } finally {
+    await h.close();
+  }
+});
+
+test('CLI: a failed download does not leave a partial file behind', async () => {
+  const h = await startCliHarness();
+  try {
+    const src = await h.write('ok.bin', Buffer.from('payload'));
+    const up = JSON.parse((await h.run(['upload', src, '--name', 'db/ok.bin', '--json'])).stdout);
+
+    // Delete it remotely, then try to download: the transfer must fail and must
+    // not leave a truncated file that looks like a usable backup.
+    assert.equal((await h.run(['delete', String(up.id), '--json'])).code, 0);
+    const target = join(h.dir, 'restored.bin');
+    const res = await h.run(['download', String(up.id), target]);
+    assert.notEqual(res.code, 0);
+    assert.equal(existsSync(target), false, 'no partial file may be left on a failed download');
+    assert.equal(existsSync(`${target}.part`), false, 'no .part file may be left behind');
+  } finally {
+    await h.close();
+  }
+});
+
+test('CLI: unencrypted mode stores plaintext', async () => {
+  const h = await startCliHarness({ encryption: false });
+  try {
+    const payload = Buffer.from('plain text backup');
+    const src = await h.write('plain.txt', payload);
+    const up = await h.run(['upload', src, '--name', 'plain.txt', '--json']);
+    assert.equal(up.code, 0, up.stderr);
+    const uploaded = JSON.parse(up.stdout);
+    assert.equal(uploaded.encrypted, false);
+
+    const remote = h.mock.files.get(uploaded.id);
+    assert.ok(remote.data.equals(payload));
+  } finally {
+    await h.close();
+  }
+});
+
+test('CLI: missing credentials produce a clear error', async () => {
+  const h = await startCliHarness();
+  try {
+    const { spawn } = await import('node:child_process');
+    const child = spawn(process.execPath, ['bin/pcloud-backup.js', 'info'], {
+      cwd: new URL('..', import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, '$1'),
+      env: { PATH: process.env.PATH, SystemRoot: process.env.SystemRoot },
+    });
+    let stderr = '';
+    child.stderr.on('data', (d) => {
+      stderr += d;
+    });
+    const code = await new Promise((resolve) => child.on('close', resolve));
+    assert.equal(code, 1);
+    assert.match(stderr, /No pCloud credentials configured/);
+  } finally {
+    await h.close();
+  }
+});
+
+test('CLI: unknown command exits with code 2', async () => {
+  const h = await startCliHarness();
+  try {
+    const res = await h.run(['bogus']);
+    assert.equal(res.code, 2);
+    assert.match(res.stderr, /Unknown command/);
+  } finally {
+    await h.close();
+  }
+});
+
+test('CLI: help is printed without configuration', async () => {
+  const h = await startCliHarness();
+  try {
+    const res = await h.run(['--help']);
+    assert.equal(res.code, 0);
+    assert.match(res.stdout, /pcloud-backup serve/);
+  } finally {
+    await h.close();
+  }
+});

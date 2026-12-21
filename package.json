@@ -1,0 +1,48 @@
+{
+  "name": "pcloud-backup-bridge",
+  "version": "1.0.0",
+  "description": "HTTP/JSON bridge between backup servers and pCloud, with client-side AES-256-GCM encryption",
+  "type": "module",
+  "engines": {
+    "node": ">=18.17.0"
+  },
+  "bin": {
+    "pcloud-backup": "bin/pcloud-backup.js"
+  },
+  "main": "src/index.js",
+  "files": [
+    "bin/",
+    "src/",
+    "deploy/",
+    "docs/",
+    "scripts/*.sh",
+    "scripts/*.md",
+    "scripts/backup.env.example",
+    "README.md",
+    "LICENSE",
+    "AGENTS.md"
+  ],
+  "scripts": {
+    "start": "node bin/pcloud-backup.js serve",
+    "test": "node --test test",
+    "test:integration": "node --test test/integration/real-pcloud.test.js",
+    "test:scripts": "bash test/scripts/acceptance.sh",
+    "check": "node --check src/index.js && node --check bin/pcloud-backup.js"
+  },
+  "keywords": [
+    "pcloud",
+    "backup",
+    "encryption",
+    "bridge",
+    "aes-256-gcm"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/USERNAME/pcloud-backup-bridge.git"
+  },
+  "bugs": {
+    "url": "https://github.com/USERNAME/pcloud-backup-bridge/issues"
+  },
+  "homepage": "https://github.com/USERNAME/pcloud-backup-bridge#readme",
+  "license": "MIT"
+}

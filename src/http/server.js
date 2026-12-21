@@ -1,0 +1,103 @@
+import { createServer } from 'node:http';
+import { AppError, notFound } from '../util/errors.js';
+import { createAuth } from './auth.js';
+import { buildRouter } from './router.js';
+import { sendError, sendJson } from './respond.js';
+
+/**
+ * Creates the bridge HTTP server.
+ *
+ * @param {object} options
+ * @param {import('../store/backup-store.js').BackupStore} options.store
+ * @param {object} options.config
+ * @param {object} options.logger
+ */
+export function createBridgeServer({ store, config, logger, health }) {
+  if (!config.server.apiToken) {
+    throw new AppError(
+      'BRIDGE_API_TOKEN must be set: the bridge exposes your backups and must not run unauthenticated.',
+      { status: 500, code: 'invalid_config' },
+    );
+  }
+
+  const startedAt = Date.now();
+  const router = buildRouter({ store, config, logger, startedAt, health });
+  const authenticate = createAuth({ token: config.server.apiToken, logger });
+
+  // Bound the number of requests in flight. Each upload/download holds stream
+  // buffers, so an unbounded queue would let a burst of clients exhaust RAM.
+  const maxConcurrent = config.server.maxConcurrentRequests || 32;
+  let active = 0;
+
+  const server = createServer(async (req, res) => {
+    const started = process.hrtime.bigint();
+    let url;
+    try {
+      url = new URL(req.url, `http://${req.headers.host || 'localhost'}`);
+    } catch {
+      sendJson(res, 400, { error: { code: 'bad_request', message: 'Malformed request URL' } });
+      return;
+    }
+
+    res.on('finish', () => {
+      const ms = Number(process.hrtime.bigint() - started) / 1e6;
+      logger.info('request', {
+        method: req.method,
+        path: url.pathname,
+        status: res.statusCode,
+        ms: Math.round(ms),
+      });
+    });
+
+    if (active >= maxConcurrent) {
+      res.setHeader('Retry-After', '1');
+      sendJson(res, 503, {
+        error: { code: 'busy', message: `Too many concurrent requests (limit ${maxConcurrent})` },
+      });
+      return;
+    }
+
+    active += 1;
+    try {
+      if (url.pathname === '/health') {
+        const match = router.match('GET', '/health');
+        const body = await match.route.handler({ req, res, url, params: {} });
+        // Map the reported status onto an HTTP code so Docker HEALTHCHECK and
+        // systemd watchdogs actually notice a broken bridge. A hardcoded 200
+        // would report healthy while the token is expired.
+        const code = body.status === 'ok' ? 200 : body.status === 'degraded' ? 200 : 503;
+        sendJson(res, code, body);
+        return;
+      }
+
+      authenticate(req);
+
+      const match = router.match(req.method, url.pathname);
+      if (!match) throw notFound(`No route for ${req.method} ${url.pathname}`);
+
+      const result = await match.route.handler({ req, res, url, params: match.params });
+      if (result === null) return; // handler wrote the response itself
+
+      if (result && typeof result === 'object' && 'status' in result && 'body' in result) {
+        sendJson(res, result.status, result.body);
+        return;
+      }
+      sendJson(res, 200, result);
+    } catch (err) {
+      sendError(res, err, logger);
+    } finally {
+      active -= 1;
+    }
+  });
+
+  // requestTimeout bounds the whole request *including the body*, so it must
+  // stay 0 (disabled): a multi-GB upload legitimately takes far longer than any
+  // fixed limit. The header phase is covered by headersTimeout, which is what
+  // a slow-loris attack needs. An operator who wants a hard body deadline can
+  // set BRIDGE_REQUEST_TIMEOUT_MS, accepting that slow uploads then fail.
+  server.requestTimeout = config.server.requestTimeoutMs || 0;
+  server.headersTimeout = 60_000;
+  server.keepAliveTimeout = 65_000;
+
+  return server;
+}

@@ -1,0 +1,74 @@
+import { loadConfig } from './config.js';
+import { createLogger } from './util/log.js';
+import { PCloudClient } from './pcloud/client.js';
+import { BackupStore } from './store/backup-store.js';
+import { MetadataCache } from './store/metadata-cache.js';
+import { createBridgeServer } from './http/server.js';
+import { HealthMonitor } from './util/health.js';
+
+/**
+ * Builds the full application graph from configuration.
+ * Exported so tests and the CLI can share identical wiring.
+ */
+export function createApp({ config = loadConfig(), logger, fetchImpl } = {}) {
+  const log = logger ?? createLogger(config.log);
+  const health = new HealthMonitor({
+    staleAfterMs: config.health?.staleAfterMs ?? 15 * 60_000,
+  });
+
+  const client = new PCloudClient({
+    apiHost: config.scheme ? `${config.scheme}://${config.apiHost}` : config.apiHost,
+    auth: config.auth,
+    username: config.username,
+    password: config.password,
+    logger: log.child({ component: 'pcloud' }),
+    fetchImpl,
+    health,
+    retries: config.upload?.retries ?? 3,
+  });
+
+  const store = new BackupStore({
+    client,
+    backupFolder: config.backupFolder,
+    encryption: config.encryption,
+    logger: log.child({ component: 'store' }),
+    cache: new MetadataCache({ max: config.cache?.metadataEntries ?? 5000 }),
+    chunkSize: config.upload.chunkSize,
+    // Bounds how many metadata header reads (listing) and deletes (retention)
+    // run at once. Reading N headers sequentially was 2N round-trips to pCloud;
+    // this keeps the parallelism that hides that latency while stopping a
+    // large archive from opening hundreds of connections at the same time.
+    metadataConcurrency: config.metadataConcurrency ?? 8,
+    folderCacheSize: config.cache?.folderEntries ?? 2048,
+    health,
+  });
+
+  // The HTTP server is built lazily: CLI commands such as `list` or `upload`
+  // never listen, and must not require BRIDGE_API_TOKEN to be configured.
+  let server;
+  const getServer = () => {
+    server ??= createBridgeServer({ store, config, logger: log.child({ component: 'http' }), health });
+    return server;
+  };
+
+  return {
+    config,
+    logger: log,
+    client,
+    store,
+    health,
+    get server() {
+      return getServer();
+    },
+  };
+}
+
+export { loadConfig, loadDotEnv, parseDotEnv } from './config.js';
+export { PCloudClient } from './pcloud/client.js';
+export { BackupStore, selectByPolicy, isoWeekKey } from './store/backup-store.js';
+export { MetadataCache } from './store/metadata-cache.js';
+export { createBridgeServer } from './http/server.js';
+export { createLogger, silentLogger } from './util/log.js';
+export { HealthMonitor } from './util/health.js';
+export { AppError } from './util/errors.js';
+export * as crypto from './crypto/container.js';

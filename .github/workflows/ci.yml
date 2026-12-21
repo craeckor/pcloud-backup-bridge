@@ -1,0 +1,75 @@
+name: CI
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: test (node ${{ matrix.node }} / ${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        # 18.17 is the declared engine floor; 20 and 22 are the LTS lines most
+        # deployments will actually run.
+        node: ['18.17', '20', '22']
+        os: [ubuntu-latest]
+        include:
+          # Windows is a supported target for the CLI and the service wrapper,
+          # and it is where the temp-file cleanup and path handling differ.
+          - node: '20'
+            os: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node }}
+
+      # No dependencies to install: the project uses only node: builtins.
+      - name: Test
+        run: npm test
+
+  scripts:
+    name: operator scripts
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Run the acceptance suite
+        run: npm run test:scripts
+
+  lint:
+    name: syntax and line endings
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Check every source file parses
+        run: |
+          npm run check
+          for f in src/*.js src/*/*.js bin/*.js test/*.js; do
+            node --check "$f"
+          done
+
+      - name: Check the shell scripts parse and have no CRLF
+        run: |
+          for f in scripts/*.sh deploy/pcloud-backup.openrc test/scripts/*.sh; do
+            bash -n "$f"
+            if [ "$(tr -cd '\r' < "$f" | wc -c)" -ne 0 ]; then
+              echo "CRLF line endings in $f" >&2
+              exit 1
+            fi
+          done
