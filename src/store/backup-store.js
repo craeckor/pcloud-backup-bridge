@@ -6,18 +6,23 @@ import { join } from 'node:path';
 import { Readable, Transform, pipeline } from 'node:stream';
 import { once } from 'node:events';
 import { badRequest, conflict, notFound, payloadTooLarge, upstreamError } from '../util/errors.js';
+import { redact } from '../util/health.js';
 import { normaliseName } from '../util/bytes.js';
 import {
   decryptStream,
   encryptStream,
   containerSize,
   looksEncrypted,
+  readContainerHeader,
   readContainerMetadata,
   readContainerFooter,
   CryptoError,
   DEFAULT_CHUNK_SIZE,
 } from '../crypto/container.js';
 
+// Initial header probe. The writer permits metadata up to 1 MiB, so when the
+// header declares a larger length readMetadata fetches the exact remainder
+// instead of treating a valid container as truncated.
 const HEADER_PROBE_BYTES = 64 * 1024;
 const FOOTER_PROBE_BYTES = 4096;
 const DEFAULT_FOLDER_CACHE_SIZE = 2048;
@@ -92,9 +97,19 @@ export async function sweepOrphanedSpools({ olderThanMs = 6 * 3600_000 } = {}) {
     const dir = join(root, name);
     try {
       const info = await stat(dir);
-      if (!info.isDirectory() || info.mtimeMs > cutoff) continue;
+      if (!info.isDirectory()) continue;
+      // Check the payload file's mtime: a directory's mtime does not change
+      // while bytes are appended, so a long upload could be swept by a second
+      // starting process.
+      let mtimeMs = info.mtimeMs;
+      try {
+        mtimeMs = (await stat(join(dir, 'payload'))).mtimeMs;
+      } catch {
+        // Fall back to the directory mtime.
+      }
+      if (mtimeMs > cutoff) continue;
       bytes += await directorySize(dir);
-      await rm(dir, { recursive: true, force: true });
+      await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
       swept += 1;
     } catch {
       // Raced with another process, or not ours to delete. Never fatal.
@@ -218,7 +233,7 @@ export async function spoolToTemp(body, { maxBytes = 0, onProgress, openStream =
     // never settles — which would hang the request forever and leave the spooled
     // plaintext on disk.
     if (!out.closed) await once(out, 'close').catch(() => {});
-    await rm(dir, { recursive: true, force: true }).catch(() => {});
+    await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }).catch(() => {});
     throw err;
   }
   // A spooled read stream may never be consumed (e.g. containerSize throws
@@ -239,7 +254,7 @@ export async function spoolToTemp(body, { maxBytes = 0, onProgress, openStream =
         readStream.destroy();
         await once(readStream, 'close').catch(() => {});
       }
-      await rm(dir, { recursive: true, force: true }).catch(() => {});
+      await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }).catch(() => {});
     },
   };
 }
@@ -292,6 +307,9 @@ export class BackupStore {
     // backup" and then both upload under overwrite=false. Entries are deleted
     // as soon as the last waiter leaves, so this map never grows unboundedly.
     this._nameLocks = new Map();
+    // folderid -> parentfolderid, bounded like the path cache. Used to prove a
+    // fileid lies under backupFolder without trusting a client-supplied path.
+    this._parentById = new Map();
   }
 
   /**
@@ -369,8 +387,28 @@ export class BackupStore {
 
   // ------------------------------------------------------------- folders
 
+  /** Forgets a cached folder path and every cached descendant of it. */
+  _invalidateFolderTree(clean) {
+    const prefix = clean === '/' ? '/' : `${clean}/`;
+    for (const key of [...this._folderIds.keys()]) {
+      if (key === clean || key.startsWith(prefix)) this._folderIds.delete(key);
+    }
+    // Parent relations for deleted folders are stale too; clearing is rare and
+    // cheap compared to tracking which ids belonged to the removed subtree.
+    this._parentById.clear();
+  }
+
+  _rememberParent(childId, parentId) {
+    if (typeof childId !== 'number' || typeof parentId !== 'number') return;
+    this._parentById.delete(childId);
+    this._parentById.set(childId, parentId);
+    while (this._parentById.size > this._folderCacheSize) {
+      this._parentById.delete(this._parentById.keys().next().value);
+    }
+  }
+
   /** Resolves a pCloud path to a folderid, creating missing segments. */
-  async ensureFolder(path) {
+  async ensureFolder(path, { retried = false } = {}) {
     const clean = path.replace(/\/+$/, '') || '/';
     if (clean === '/') return 0;
     const cached = this._lookupFolder(clean);
@@ -379,18 +417,52 @@ export class BackupStore {
     const segments = clean.split('/').filter(Boolean);
     let parentId = 0;
     let current = '';
+    try {
+      for (const segment of segments) {
+        current += `/${segment}`;
+        const known = this._lookupFolder(current);
+        if (known !== undefined) {
+          parentId = known;
+          continue;
+        }
+        const payload = await this.client.createFolderIfNotExists(parentId, segment);
+        const id = payload.metadata?.folderid;
+        if (typeof id !== 'number') throw upstreamError('pCloud did not return a folderid');
+        this._rememberFolder(current, id);
+        this._rememberParent(id, parentId);
+        parentId = id;
+      }
+    } catch (err) {
+      // A folder deleted or renamed in pCloud while the bridge is running
+      // leaves a stale id in the cache. pCloud answers 2005/2004; drop the
+      // stale subtree and resolve once more instead of failing every upload.
+      if (!retried && (err?.code === 'pcloud_2005' || err?.code === 'pcloud_2004')) {
+        this._invalidateFolderTree(clean);
+        return this.ensureFolder(path, { retried: true });
+      }
+      throw err;
+    }
+    return parentId;
+  }
+
+  /** Walks cached/live folder metadata to find a folder by logical path, without creating it. */
+  async _findFolderByPath(relPath) {
+    const segments = String(relPath || '').split('/').filter(Boolean);
+    let parentId = await this.rootFolderId();
+    let current = this.backupFolder.replace(/\/+$/, '') || '/';
     for (const segment of segments) {
-      current += `/${segment}`;
+      current = current === '/' ? `/${segment}` : `${current}/${segment}`;
       const known = this._lookupFolder(current);
       if (known !== undefined) {
         parentId = known;
         continue;
       }
-      const payload = await this.client.createFolderIfNotExists(parentId, segment);
-      const id = payload.metadata?.folderid;
-      if (typeof id !== 'number') throw upstreamError('pCloud did not return a folderid');
-      this._rememberFolder(current, id);
-      parentId = id;
+      const payload = await this.client.listFolder(parentId);
+      const found = (payload.metadata?.contents ?? []).find((e) => e.isfolder && e.name === segment);
+      if (!found) return undefined;
+      this._rememberFolder(current, found.folderid);
+      this._rememberParent(found.folderid, parentId);
+      parentId = found.folderid;
     }
     return parentId;
   }
@@ -425,9 +497,20 @@ export class BackupStore {
    * @param {boolean} [options.withMetadata] decrypt container headers
    */
   async list({ prefix = '', recursive = true, withMetadata = true } = {}) {
-    const rootId = await this.rootFolderId();
-    const payload = await this.client.listFolder(rootId, { recursive });
     const cleanPrefix = prefix ? prefix.replace(/\/+$/, '') : '';
+    let rootId = await this.rootFolderId();
+    let listRootRel = '';
+    let listRecursive = recursive;
+    if (!recursive && cleanPrefix) {
+      // A non-recursive root listing contains no nested entries, so a nested
+      // prefix always produced an empty list. Resolve the prefix folder first
+      // and list its direct children.
+      const found = await this._findFolderByPath(cleanPrefix);
+      if (found === undefined) return [];
+      rootId = found;
+      listRootRel = cleanPrefix;
+    }
+    const payload = await this.client.listFolder(rootId, { recursive: listRecursive });
     const matches = (name) =>
       !cleanPrefix || name === cleanPrefix || name.startsWith(`${cleanPrefix}/`);
 
@@ -438,13 +521,13 @@ export class BackupStore {
       for (const entry of node.contents ?? []) {
         const rel = relPath ? `${relPath}/${entry.name}` : entry.name;
         if (entry.isfolder) {
-          if (recursive) walk(entry, rel);
+          if (listRecursive) walk(entry, rel);
           continue;
         }
         if (matches(rel)) files.push({ entry, logicalName: rel });
       }
     };
-    walk(payload.metadata, '');
+    walk(payload.metadata, listRootRel);
 
     // Metadata reads are two sequential HTTPS round-trips per object (header +
     // footer). Sequentially, listing 1,000 backups cost 2,000 round-trips —
@@ -467,7 +550,8 @@ export class BackupStore {
           const meta = await this.readMetadata(entry);
           return { ...base, ...meta, size: entry.size, encryptedSize: entry.size };
         } catch (err) {
-          return { ...base, metadataError: err.message };
+          // Error text can carry an upstream URL; never return a query string.
+          return { ...base, metadataError: redact(err?.message ?? err) };
         }
       }
       return base;
@@ -485,9 +569,17 @@ export class BackupStore {
     // hash matches, so the cached header cannot be trusted.
     if (cached && cached.encryptedSize === entry.size) return cached;
 
-    const head = await this._fetchRange(entry.fileid, 0, HEADER_PROBE_BYTES - 1);
+    let head = await this._fetchRange(entry.fileid, 0, HEADER_PROBE_BYTES - 1);
     if (!looksEncrypted(head)) {
       throw new CryptoError('Object is not an encrypted container');
+    }
+    // The header stores its metadata length. The writer allows up to 1 MiB of
+    // metadata while this probe is 64 KiB; when the metadata does not fit,
+    // fetch exactly the rest of the header rather than rejecting a valid object.
+    const probeHeader = readContainerHeader(head);
+    if (head.length < probeHeader.headerLength) {
+      head = await this._fetchRange(entry.fileid, 0, probeHeader.headerLength - 1);
+      if (head.length < probeHeader.headerLength) throw new CryptoError('Container header is truncated');
     }
     const { header, metadata } = await readContainerMetadata(head, this._decryptOptions());
 
@@ -552,18 +644,12 @@ export class BackupStore {
     } finally {
       if (timer) clearTimeout(timer);
     }
-    if (res.status === 206) {
-      // Bounded by the range we asked for. A 206 carrying more than the
-      // requested span (a buggy proxy, or pCloud returning the whole object)
-      // would otherwise be buffered in full.
-      const wanted = end - start + 1;
-      const got = Buffer.from(await res.arrayBuffer());
-      return got.length > wanted ? got.subarray(0, wanted) : got;
-    }
     if (!res.ok) {
       throw upstreamError(`Failed to read object range (HTTP ${res.status})`, { fileid });
     }
-    // Server ignored Range: read only what we need, then cancel.
+    // Read only what we need, then cancel. This applies to 206 too: a buggy
+    // proxy or pCloud returning the whole object with a 206 status would
+    // otherwise be buffered in full before the `wanted` clamp.
     const reader = res.body.getReader();
     const chunks = [];
     let total = 0;
@@ -608,25 +694,68 @@ export class BackupStore {
     overwrite = true,
     maxBytes = 0,
     onProgress,
+    signal,
   }) {
     const logicalName = normaliseName(name);
     // Serialise per logical name. Without this, two concurrent uploads can both
     // read "no such backup" and then both write under overwrite=false — both
     // report success with the same fileid and one payload is silently lost.
     return this._withNameLock(logicalName, () =>
-      this._uploadLocked({ logicalName, body, size, source, note, createdAt, overwrite, maxBytes, onProgress }),
+      this._uploadLocked({
+        logicalName,
+        body,
+        size,
+        source,
+        note,
+        createdAt,
+        overwrite,
+        maxBytes,
+        onProgress,
+        signal,
+      }),
     );
   }
 
-  async _uploadLocked({ logicalName, body, size, source, note, createdAt, overwrite, maxBytes, onProgress }) {
+  async _uploadLocked({
+    logicalName,
+    body,
+    size,
+    source,
+    note,
+    createdAt,
+    overwrite,
+    maxBytes,
+    onProgress,
+    signal,
+  }) {
     const { base } = BackupStore.splitName(logicalName);
-    const folderid = await this.folderForName(logicalName);
+    let folderid = await this.folderForName(logicalName);
 
     // `existing` feeds two things: the conflict check when overwrite=false, and
     // the `replaced` flag in the result (public behaviour, so it must stay
     // accurate). One listing is the cost of both; `_findFile` stops scanning as
     // soon as it has a match rather than materialising the whole folder.
-    const existing = await this._findFile(folderid, base);
+    let existing;
+    try {
+      existing = await this._findFile(folderid, base);
+    } catch (err) {
+      // The cached folder id can be stale if the folder was deleted in pCloud
+      // while the bridge was running. Drop the cache and resolve it once more.
+      if (err?.code === 'pcloud_2005' || err?.code === 'pcloud_2004') {
+        const dir = BackupStore.splitName(logicalName).dir;
+        const folderPath = dir ? `${this.backupFolder}/${dir}` : this.backupFolder;
+        this._invalidateFolderTree(folderPath);
+        folderid = await this.folderForName(logicalName);
+        try {
+          existing = await this._findFile(folderid, base);
+        } catch (retryErr) {
+          if (retryErr?.code === 'pcloud_2005' || retryErr?.code === 'pcloud_2004') existing = null;
+          else throw retryErr;
+        }
+      } else {
+        throw err;
+      }
+    }
     if (existing && !overwrite) {
       throw conflict(`A backup named "${logicalName}" already exists`, { id: existing.fileid });
     }
@@ -733,6 +862,7 @@ export class BackupStore {
         size: uploadSize,
         mtime: Math.floor(Date.parse(createdAtIso) / 1000),
         renameIfExists: false,
+        signal,
       });
       uploadOk = true;
     } finally {
@@ -781,6 +911,54 @@ export class BackupStore {
     return result;
   }
 
+  /**
+   * Proves a fileid is a file inside backupFolder. The API takes raw fileids;
+   * without this check a token holder could read, stat, list revisions of, or
+   * delete any object anywhere in the account, not just the backup folder.
+   * Returns the stat metadata when allowed, throws notFound otherwise.
+   */
+  async _assertInBackupFolder(fileid) {
+    const stat = await this.client.stat(fileid);
+    const meta = stat.metadata;
+    if (!meta || meta.isfolder) throw notFound(`Backup ${fileid} not found`);
+    const rootId = await this.rootFolderId();
+    if (meta.parentfolderid === undefined || meta.parentfolderid === null) {
+      // stat may omit parentfolderid in some API regions; fall back to the
+      // authoritative listing of the backup tree.
+      const listed = await this.list({ withMetadata: false });
+      if (!listed.some((b) => b.id === fileid)) throw notFound(`Backup ${fileid} not found`);
+      return meta;
+    }
+    // Walk parents up to the configured root, caching each relation. A cold
+    // process needs one listfolder per nesting level, not a full tree scan.
+    let parentId = meta.parentfolderid;
+    const seen = new Set();
+    let walkComplete = true;
+    for (let depth = 0; depth < 512; depth += 1) {
+      if (parentId === rootId) return meta;
+      if (parentId === 0 || parentId === undefined || parentId === null || seen.has(parentId)) break;
+      seen.add(parentId);
+      let next = this._parentById.get(parentId);
+      if (next === undefined) {
+        const payload = await this.client.listFolder(parentId);
+        next = payload.metadata?.parentfolderid;
+        if (next === undefined || next === null) {
+          walkComplete = false;
+          break;
+        }
+        this._rememberParent(parentId, next);
+      }
+      parentId = next;
+    }
+    if (parentId === rootId) return meta;
+    if (walkComplete) throw notFound(`Backup ${fileid} not found`);
+    // The API did not return parentfolderid for some folder on the path; fall
+    // back to the authoritative recursive listing of backupFolder.
+    const listed = await this.list({ withMetadata: false });
+    if (!listed.some((b) => b.id === fileid)) throw notFound(`Backup ${fileid} not found`);
+    return meta;
+  }
+
   /** Finds a direct child file by name inside a folder. */
   async _findFile(folderid, name) {
     const payload = await this.client.listFolder(folderid);
@@ -794,9 +972,7 @@ export class BackupStore {
    * @param {number} fileid
    */
   async open(fileid) {
-    const stat = await this.client.stat(fileid);
-    const meta = stat.metadata;
-    if (!meta || meta.isfolder) throw notFound(`Backup ${fileid} not found`);
+    const meta = await this._assertInBackupFolder(fileid);
 
     const { stream } = await this.client.downloadFile(fileid);
     const nodeStream = Readable.fromWeb(stream);
@@ -835,7 +1011,19 @@ export class BackupStore {
 
   // --------------------------------------------------------------- delete
 
+  /** Stats a file only when it lives inside the configured backup folder. */
+  async statBackup(fileid) {
+    return this._assertInBackupFolder(fileid);
+  }
+
+  /** Lists revisions only for a file inside the configured backup folder. */
+  async listRevisions(fileid) {
+    await this._assertInBackupFolder(fileid);
+    return this.client.listRevisions(fileid);
+  }
+
   async remove(fileid) {
+    await this._assertInBackupFolder(fileid);
     const payload = await this.client.deleteFile(fileid);
     this.cache?.delete(fileid);
     this.logger?.info('Backup deleted', { id: fileid });
@@ -878,6 +1066,7 @@ export class BackupStore {
    * evict each other.
    */
   async planRetention(policy, { prefix = '', includeUnreadable = false } = {}) {
+    assertPolicyNotDestructive(policy);
     const backups = await this.list({ prefix, recursive: true, withMetadata: true });
 
     // Objects whose header cannot be decrypted are invisible to the policy:

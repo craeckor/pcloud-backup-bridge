@@ -88,7 +88,8 @@ src/util/log.js              tiny structured logger
 test/                        node:test suites + mock-pcloud.js
 test/integration/            real-pCloud round trip (opt-in, skipped by default)
 deploy/                      systemd, OpenRC, NSSM installer
-test/scripts/                acceptance suite for the shell scripts (bash, mock pCloud)
+test/scripts/                mock pCloud server for the local shell-script acceptance suite
+                             (acceptance.sh and scripts/ are gitignored operator-local)
 ```
 
 One file, one job. `bin/pcloud-backup.js` is the only place that parses argv;
@@ -222,6 +223,28 @@ disagree, CONTRIBUTING.md is authoritative and this list is stale.
     expired token only burns rate limit; un-jittered retries from several
     replicas arrive as a single burst and earn the rate limit they are backing
     off from.
+33. **Fileids are scoped to `PCLOUD_BACKUP_FOLDER`.** `open`/`remove`/`verify`/
+    `statBackup`/`listRevisions` call `_assertInBackupFolder` first, so a token
+    holder cannot reach arbitrary objects elsewhere in the account.
+34. **A client disconnect never wedges a request.** The download handler observes
+    `res` `close` before its first await; an upload passes an `AbortSignal`
+    derived from the same event into `uploadFile`; `decryptStream` returns its
+    source iterator in a `finally` and rejects trailing bytes after the
+    terminator. A disconnected peer must not hold a concurrency slot or an
+    upstream socket.
+35. **Header reads adapt to metadata size.** The writer allows up to 1 MiB of
+    metadata; `readMetadata` probes 64 KiB and re-fetches the exact header
+    length when the header says it is larger, instead of misreporting a valid
+    object as truncated.
+36. **pCloud login sends `username`/`password` on the `getauth` call, and only
+    there.** Login parameters are global; omitting them fails with result 1000,
+    and echoing them into an error would leak the password.
+37. **`/health` exposes liveness, not configuration.** It is unauthenticated, so
+    it omits the backup folder, API host, and internal error detail, answers only
+    `GET`/`HEAD`, and does not consume a concurrency slot.
+38. **scrypt derivations are serialised process-wide.** The per-derivation
+    memory cap is 1 GiB, so parallel derivations in a listing would multiply it
+    by `metadataConcurrency`. The format and key derivation are unchanged.
 
 Full rationale: [docs/CONTRIBUTING.md#invariants](docs/CONTRIBUTING.md#invariants).
 
@@ -231,7 +254,8 @@ Full rationale: [docs/CONTRIBUTING.md#invariants](docs/CONTRIBUTING.md#invariant
 
 ```bash
 npm test                                  # full suite (~8 s, no network)
-npm run test:scripts                      # shell scripts end to end (bash + mock pCloud)
+bash test/scripts/acceptance.sh           # shell scripts end to end (local checkout only;
+                                          # scripts/ and acceptance.sh are gitignored)
 node --test test/store.test.js            # one file
 node --test test/store.test.js --test-name-pattern="retention"
 npm run check                             # syntax check only

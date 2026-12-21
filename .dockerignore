@@ -1,0 +1,10 @@
+# Keep credentials, plaintext spools, and test fixtures out of the build context.
+.git
+.env
+.env.*
+!.env.example
+/test-upload/
+/spool/
+/scripts/
+test/
+docs/

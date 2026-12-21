@@ -18,7 +18,11 @@
     "tools/",
     "README.md",
     "LICENSE",
-    "AGENTS.md"
+    "AGENTS.md",
+    "Dockerfile",
+    "docker-compose.yml",
+    ".dockerignore",
+    ".env.example"
   ],
   "scripts": {
     "start": "node bin/pcloud-backup.js serve",

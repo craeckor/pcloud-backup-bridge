@@ -84,6 +84,22 @@ export function validateScryptHeader({ N, r, p }) {
   if (!Number.isInteger(p) || p < 1 || p > 16) throw new CryptoError('Invalid scrypt p in header');
 }
 
+// A single derivation may legitimately use up to MAX_SCRYPT_BYTES, and a
+// listing decrypts many headers through a bounded-but-parallel pool. Running
+// those derivations concurrently multiplies that per-derivation ceiling by
+// metadataConcurrency (up to 64) and can exhaust RAM on one request, so scrypt
+// work is serialised process-wide. The format and key derivation are unchanged;
+// only how many derivations can allocate at once is bounded.
+let scryptTail = Promise.resolve();
+function runScryptSerially(task) {
+  const result = scryptTail.then(task, task);
+  scryptTail = result.then(
+    () => {},
+    () => {},
+  );
+  return result;
+}
+
 /**
  * Derives the 32 byte AES key for a container.
  * Raw keys are used as-is; passphrases go through scrypt with the per-file salt.
@@ -106,12 +122,14 @@ export async function deriveKey({ rawKey, passphrase, salt, scrypt: params }) {
       limitBytes: MAX_SCRYPT_BYTES,
     });
   }
-  return scrypt(passphrase.normalize('NFKC'), salt, 32, {
-    N,
-    r,
-    p,
-    maxmem: scryptMaxmem(N, r),
-  });
+  return runScryptSerially(() =>
+    scrypt(passphrase.normalize('NFKC'), salt, 32, {
+      N,
+      r,
+      p,
+      maxmem: scryptMaxmem(N, r),
+    }),
+  );
 }
 
 /**
@@ -417,6 +435,16 @@ export function decryptStream(source, options = {}) {
     let metadata = null;
 
     const it = source[Symbol.asyncIterator]();
+    let iteratorReleased = false;
+    const releaseIterator = async () => {
+      if (iteratorReleased) return;
+      iteratorReleased = true;
+      try {
+        await it.return?.();
+      } catch {
+        // Releasing the source must never mask the real decryption outcome.
+      }
+    };
 
     const compact = () => {
       if (pos === 0) return;
@@ -450,119 +478,133 @@ export function decryptStream(source, options = {}) {
       return true;
     };
 
-    // --- header ---
-    if (!(await need(FIXED_HEADER_LENGTH))) throw new CryptoError('Not an encrypted container (too short)');
-    if (!buf.subarray(pos, pos + 4).equals(MAGIC)) throw new CryptoError('Not an encrypted container (bad magic)');
-    const version = buf.readUInt8(pos + 4);
-    if (version !== VERSION) throw new CryptoError(`Unsupported container version ${version}`);
-    const flags = buf.readUInt8(pos + 5);
-    const chunkSize = buf.readUInt32BE(pos + 6);
-    if (chunkSize < MIN_CHUNK_SIZE || chunkSize > MAX_CHUNK_SIZE) {
-      throw new CryptoError('Invalid chunk size in header');
-    }
-    const salt = Buffer.from(buf.subarray(pos + 10, pos + 10 + SALT_LENGTH));
-    let o = pos + 10 + SALT_LENGTH;
-    const scryptParams = {
-      N: buf.readUInt32BE(o),
-      r: buf.readUInt32BE(o + 4),
-      p: buf.readUInt32BE(o + 8),
-    };
-    o += 12;
-    const baseNonce = Buffer.from(buf.subarray(o, o + BASE_NONCE_LENGTH));
-    o += BASE_NONCE_LENGTH;
-    const metaLen = buf.readUInt32BE(o);
-    // Bounded as ciphertext: plaintext cap + GCM tag.
-    if (metaLen < TAG_LENGTH || metaLen > MAX_META_CIPHERTEXT_LENGTH) {
-      throw new CryptoError('Invalid metadata length');
-    }
-
-    if (!(await need(FIXED_HEADER_LENGTH + metaLen))) throw new CryptoError('Truncated container header');
-    const fixed = Buffer.from(buf.subarray(pos, pos + FIXED_HEADER_LENGTH));
-    const metaCt = Buffer.from(buf.subarray(pos + FIXED_HEADER_LENGTH, pos + FIXED_HEADER_LENGTH + metaLen));
-    const headerBytes = Buffer.concat([fixed, metaCt]);
-    pos += FIXED_HEADER_LENGTH + metaLen;
-
-    // Metadata AAD is the fixed header with metaLen zeroed (see encryptStream).
-    const metaAad = Buffer.from(fixed);
-    metaAad.writeUInt32BE(0, FIXED_HEADER_LENGTH - 4);
-
-    const passphraseDerived = (flags & FLAG_PASSPHRASE) !== 0;
-    const useRaw = Boolean(rawKey) && !passphraseDerived;
-    const key = await deriveKey({
-      rawKey: useRaw ? rawKey : undefined,
-      passphrase: useRaw ? undefined : passphrase,
-      salt,
-      scrypt: scryptParams,
-    });
-
-    const metaPlain = open(key, nonceFor(baseNonce, META_COUNTER), metaAad, metaCt);
     try {
-      metadata = JSON.parse(metaPlain.toString('utf8'));
-    } catch {
-      throw new CryptoError('Container metadata is not valid JSON');
+      // --- header ---
+      if (!(await need(FIXED_HEADER_LENGTH))) throw new CryptoError('Not an encrypted container (too short)');
+      if (!buf.subarray(pos, pos + 4).equals(MAGIC)) throw new CryptoError('Not an encrypted container (bad magic)');
+      const version = buf.readUInt8(pos + 4);
+      if (version !== VERSION) throw new CryptoError(`Unsupported container version ${version}`);
+      const flags = buf.readUInt8(pos + 5);
+      const chunkSize = buf.readUInt32BE(pos + 6);
+      if (chunkSize < MIN_CHUNK_SIZE || chunkSize > MAX_CHUNK_SIZE) {
+        throw new CryptoError('Invalid chunk size in header');
+      }
+      const salt = Buffer.from(buf.subarray(pos + 10, pos + 10 + SALT_LENGTH));
+      let o = pos + 10 + SALT_LENGTH;
+      const scryptParams = {
+        N: buf.readUInt32BE(o),
+        r: buf.readUInt32BE(o + 4),
+        p: buf.readUInt32BE(o + 8),
+      };
+      o += 12;
+      const baseNonce = Buffer.from(buf.subarray(o, o + BASE_NONCE_LENGTH));
+      o += BASE_NONCE_LENGTH;
+      const metaLen = buf.readUInt32BE(o);
+      // Bounded as ciphertext: plaintext cap + GCM tag.
+      if (metaLen < TAG_LENGTH || metaLen > MAX_META_CIPHERTEXT_LENGTH) {
+        throw new CryptoError('Invalid metadata length');
+      }
+
+      if (!(await need(FIXED_HEADER_LENGTH + metaLen))) throw new CryptoError('Truncated container header');
+      const fixed = Buffer.from(buf.subarray(pos, pos + FIXED_HEADER_LENGTH));
+      const metaCt = Buffer.from(buf.subarray(pos + FIXED_HEADER_LENGTH, pos + FIXED_HEADER_LENGTH + metaLen));
+      const headerBytes = Buffer.concat([fixed, metaCt]);
+      pos += FIXED_HEADER_LENGTH + metaLen;
+
+      // Metadata AAD is the fixed header with metaLen zeroed (see encryptStream).
+      const metaAad = Buffer.from(fixed);
+      metaAad.writeUInt32BE(0, FIXED_HEADER_LENGTH - 4);
+
+      const passphraseDerived = (flags & FLAG_PASSPHRASE) !== 0;
+      const useRaw = Boolean(rawKey) && !passphraseDerived;
+      const key = await deriveKey({
+        rawKey: useRaw ? rawKey : undefined,
+        passphrase: useRaw ? undefined : passphrase,
+        salt,
+        scrypt: scryptParams,
+      });
+
+      const metaPlain = open(key, nonceFor(baseNonce, META_COUNTER), metaAad, metaCt);
+      try {
+        metadata = JSON.parse(metaPlain.toString('utf8'));
+      } catch {
+        throw new CryptoError('Container metadata is not valid JSON');
+      }
+
+      // --- chunks ---
+      for (;;) {
+        if (!(await need(5))) throw new CryptoError('Container ended without a terminator (truncated upload)');
+        const type = buf.readUInt8(pos);
+        const len = buf.readUInt32BE(pos + 1);
+
+        // Bound each frame type by what this format can actually produce. The
+        // previous bound allowed 1024 bytes of unexplained slack, which is just
+        // extra room for a malformed input to sit in before it is rejected.
+        if (type === CHUNK_DATA) {
+          // 1..chunkSize bytes of plaintext, plus the GCM tag.
+          if (len <= TAG_LENGTH || len > chunkSize + TAG_LENGTH) {
+            throw new CryptoError('Invalid data chunk length');
+          }
+        } else if (type === CHUNK_END) {
+          // The terminator has a fixed layout: size(8) + sha256(32) + tag(16).
+          if (len !== END_PAYLOAD_LENGTH + TAG_LENGTH) {
+            throw new CryptoError('Invalid terminator frame length');
+          }
+        } else {
+          throw new CryptoError(`Unknown chunk type ${type}`);
+        }
+
+        if (!(await need(5 + len))) throw new CryptoError('Truncated container');
+        const ct = Buffer.from(buf.subarray(pos + 5, pos + 5 + len));
+        pos += 5 + len;
+
+        if (type === CHUNK_DATA) {
+          // Checked before the nonce is built: at END_COUNTER this chunk would
+          // share the terminator's nonce, and GCM nonce reuse leaks the auth key.
+          assertCounterAvailable(counter);
+        }
+        const plain = open(key, nonceFor(baseNonce, type === CHUNK_END ? END_COUNTER : counter), headerBytes, ct);
+        if (type === CHUNK_DATA) counter += 1;
+
+        if (type === CHUNK_DATA) {
+          hash.update(plain);
+          total += plain.length;
+          yield plain;
+        } else {
+          if (plain.length !== END_PAYLOAD_LENGTH) throw new CryptoError('Invalid container terminator');
+          const expectedSize = Number(plain.readBigUInt64BE(0));
+          const expectedSha = plain.subarray(8, 40).toString('hex');
+          if (expectedSize !== total) {
+            throw new CryptoError('Size mismatch: container is truncated or corrupted', {
+              expected: expectedSize,
+              actual: total,
+            });
+          }
+          const digest = hash.digest('hex');
+          if (expectedSha !== digest) {
+            throw new CryptoError('Checksum mismatch: container is corrupted');
+          }
+          finished = true;
+          state.settled = true;
+          resolveResult({ metadata, size: total, sha256: digest });
+          break;
+        }
+      }
+
+      if (!finished) throw new CryptoError('Container ended without a terminator');
+
+      // The terminator is the end of the container. Anything after it means
+      // the object was tampered with or concatenated; accepting it would let
+      // `verify()` report ok for a container that has extra bytes appended.
+      if (buf.length - pos > 0) throw new CryptoError('Trailing data after container terminator');
+      for (;;) {
+        const { done } = await it.next();
+        if (done) break;
+        throw new CryptoError('Trailing data after container terminator');
+      }
+    } finally {
+      await releaseIterator();
     }
-
-    // --- chunks ---
-    for (;;) {
-      if (!(await need(5))) throw new CryptoError('Container ended without a terminator (truncated upload)');
-      const type = buf.readUInt8(pos);
-      const len = buf.readUInt32BE(pos + 1);
-
-      // Bound each frame type by what this format can actually produce. The
-      // previous bound allowed 1024 bytes of unexplained slack, which is just
-      // extra room for a malformed input to sit in before it is rejected.
-      if (type === CHUNK_DATA) {
-        // 1..chunkSize bytes of plaintext, plus the GCM tag.
-        if (len <= TAG_LENGTH || len > chunkSize + TAG_LENGTH) {
-          throw new CryptoError('Invalid data chunk length');
-        }
-      } else if (type === CHUNK_END) {
-        // The terminator has a fixed layout: size(8) + sha256(32) + tag(16).
-        if (len !== END_PAYLOAD_LENGTH + TAG_LENGTH) {
-          throw new CryptoError('Invalid terminator frame length');
-        }
-      } else {
-        throw new CryptoError(`Unknown chunk type ${type}`);
-      }
-
-      if (!(await need(5 + len))) throw new CryptoError('Truncated container');
-      const ct = Buffer.from(buf.subarray(pos + 5, pos + 5 + len));
-      pos += 5 + len;
-
-      if (type === CHUNK_DATA) {
-        // Checked before the nonce is built: at END_COUNTER this chunk would
-        // share the terminator's nonce, and GCM nonce reuse leaks the auth key.
-        assertCounterAvailable(counter);
-      }
-      const plain = open(key, nonceFor(baseNonce, type === CHUNK_END ? END_COUNTER : counter), headerBytes, ct);
-      if (type === CHUNK_DATA) counter += 1;
-
-      if (type === CHUNK_DATA) {
-        hash.update(plain);
-        total += plain.length;
-        yield plain;
-      } else {
-        if (plain.length !== END_PAYLOAD_LENGTH) throw new CryptoError('Invalid container terminator');
-        const expectedSize = Number(plain.readBigUInt64BE(0));
-        const expectedSha = plain.subarray(8, 40).toString('hex');
-        if (expectedSize !== total) {
-          throw new CryptoError('Size mismatch: container is truncated or corrupted', {
-            expected: expectedSize,
-            actual: total,
-          });
-        }
-        const digest = hash.digest('hex');
-        if (expectedSha !== digest) {
-          throw new CryptoError('Checksum mismatch: container is corrupted');
-        }
-        finished = true;
-        state.settled = true;
-        resolveResult({ metadata, size: total, sha256: digest });
-        break;
-      }
-    }
-
-    if (!finished) throw new CryptoError('Container ended without a terminator');
   }
 
   const stream = Readable.from(generate(), { objectMode: false });

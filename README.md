@@ -267,7 +267,10 @@ PCLOUD_USERNAME=you@example.com
 PCLOUD_PASSWORD=...
 ```
 
-The bridge logs in once and caches the token in memory. Only use this over TLS.
+The bridge logs in once and caches the token in memory. Only use this over TLS:
+pCloud's login parameters travel in the request query string, exactly like a
+token would. A returned token is sent as `auth=` (legacy token), not
+`access_token=`.
 
 > **Data centre matters.** US accounts use `api.pcloud.com`, EU accounts use
 > `eapi.pcloud.com`. Set `PCLOUD_LOCATION=us|eu` or `PCLOUD_API_HOST` explicitly.
@@ -286,7 +289,7 @@ full list.
 | `PCLOUD_USERNAME` / `PCLOUD_PASSWORD` | — | Alternative login |
 | `PCLOUD_LOCATION` | `us` | `us` or `eu` |
 | `PCLOUD_API_HOST` | derived | Explicit API host |
-| `PCLOUD_BACKUP_FOLDER` | `/Backups` | Root folder for all backups |
+| `PCLOUD_BACKUP_FOLDER` | `/Backups` | Root folder for all backups (whitespace-only is treated as unset) |
 | `PCLOUD_ENCRYPTION_KEY` | — | Base64 32-byte AES key |
 | `PCLOUD_ENCRYPTION_PASSPHRASE` | — | Alternative to a raw key |
 | `PCLOUD_ENCRYPTION_ENABLED` | auto | `false` disables encryption |
@@ -356,7 +359,8 @@ Authorization: Bearer <BRIDGE_API_TOKEN>
 ### `GET /health`
 
 Public liveness **and readiness** probe. It reflects real upstream state rather
-than returning a hardcoded `ok`.
+than returning a hardcoded `ok`. Only `GET`/`HEAD` are answered, and it does
+not consume a concurrency slot, so it stays reachable when the bridge is busy.
 
 ```json
 {
@@ -365,7 +369,6 @@ than returning a hardcoded `ok`.
   "uptimeSeconds": 42,
   "upstream": {
     "lastSuccessAt": "2026-11-28T18:37:53.918Z",
-    "lastSuccessMethod": "listfolder",
     "consecutiveFailures": 0,
     "totalCalls": 128,
     "totalFailures": 0,
@@ -378,11 +381,13 @@ than returning a hardcoded `ok`.
     "uploadsFailed": 0,
     "downloadsFailed": 0
   },
-  "encryption": true,
-  "backupFolder": "/Backups",
-  "apiHost": "eapi.pcloud.com"
+  "encryption": true
 }
 ```
+
+Because this endpoint is unauthenticated, it does not expose the configured
+backup folder, API host, or internal error details; use the authenticated
+`GET /api/v1/info` for the configuration.
 
 | `status` | HTTP | Meaning |
 | --- | --- | --- |
@@ -411,7 +416,7 @@ Example failure:
   "upstream": {
     "authFailed": true,
     "lastError": {
-      "method": "createfolderifnotexists",
+      "at": "2026-11-28T18:37:53.918Z",
       "code": "pcloud_auth_failed",
       "message": "pCloud rejected the configured credential (Invalid 'access_token' provided.)..."
     }
@@ -433,7 +438,7 @@ Account quota plus the bridge's effective configuration.
 | Query | Default | Meaning |
 | --- | --- | --- |
 | `prefix` | — | Only backups under this logical path |
-| `recursive` | `true` | Walk sub folders |
+| `recursive` | `true` | Walk sub folders (`false` with a nested `prefix` lists that folder's direct children) |
 | `metadata` | `true` | Decrypt container headers |
 
 ```json
@@ -714,10 +719,13 @@ read off disk, so it reflects real throughput.
 A typical cron entry:
 
 ```cron
-0 2 * * * /usr/bin/node /opt/pcloud-backup/bin/pcloud-backup.js upload \
+0 2 * * * cd /opt/pcloud-backup && /usr/bin/node bin/pcloud-backup.js upload \
   /var/backups/nightly.sql.gz --name db/nightly-$(date +\%F).sql.gz --source db-01 \
   --prune --keep-last 7 >> /var/log/pcloud-backup.log 2>&1
 ```
+
+`cd` (or `--env /opt/pcloud-backup/.env`) matters: `.env` is resolved from the
+working directory, which for cron is `$HOME`.
 
 Note the **dated name** and `--prune`. See [Retention](#retention) for why both
 matter.
@@ -792,11 +800,19 @@ rc-service pcloud-backup start
 ### Docker
 
 ```bash
+mkdir -p spool
+sudo chown 100:101 spool   # the image's unprivileged `bridge` user; adjust if you changed it
 docker compose up -d --build
 ```
 
 The compose file binds to `127.0.0.1` only. Put a TLS-terminating reverse proxy
 in front if you need remote access.
+
+The `./spool` bind mount is the disk-backed temp space for uploads whose size
+the client does not declare (up to 16 GiB of plaintext). Docker creates a
+missing bind-mount directory as `root:root`, which the non-root container user
+cannot write to — create and chown it first, or use a named volume with the
+same ownership.
 
 ### Windows
 

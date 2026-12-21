@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { randomBytes } from 'node:crypto';
-import { MockPCloud } from './mock-pcloud.js';
+import { MockPCloud, listenOnFetchablePort } from './mock-pcloud.js';
 import { createApp } from '../src/index.js';
 import { silentLogger } from '../src/util/log.js';
 
@@ -46,7 +46,7 @@ async function setup({
   const realFetch = globalThis.fetch;
   const app = createApp({ config, logger: silentLogger });
 
-  await new Promise((resolve) => app.server.listen(0, '127.0.0.1', resolve));
+  await listenOnFetchablePort(app.server);
   const { port } = app.server.address();
   const base = `http://127.0.0.1:${port}`;
 
@@ -94,6 +94,132 @@ test('health endpoint is public', async () => {
     assert.equal(res.status, 200);
     assert.equal(res.json.status, 'ok');
     assert.equal(res.json.encryption, true);
+  } finally {
+    await ctx.close();
+  }
+});
+
+test('a client disconnecting during store.open releases the slot', async () => {
+  // The close listener was attached after store.open() (several round-trips),
+  // so a disconnect during those awaits was missed; the handler then wrote to
+  // a destroyed response and waited for a drain that never came, holding its
+  // concurrency slot forever.
+  const net = await import('node:net');
+  const ctx = await setup({ maxConcurrentRequests: 1 });
+  try {
+    const up = await ctx.api('/api/v1/backups?name=db%2Fslow.bin', { method: 'PUT', body: Buffer.from('x') });
+    ctx.mock.delayMs = 400;
+    ctx.mock.delayMethods = ['stat', 'getfilelink'];
+    const { port } = ctx.app.server.address();
+    const socket = net.connect(port, '127.0.0.1');
+    socket.on('error', () => {});
+    socket.write(
+      `GET /api/v1/backups/${up.json.id} HTTP/1.1\r\n` +
+        'Host: x\r\n' +
+        `Authorization: Bearer ${TOKEN}\r\n\r\n`,
+    );
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    socket.destroy();
+    await new Promise((resolve) => setTimeout(resolve, 1200));
+    ctx.mock.delayMs = 0;
+    const health = await ctx.api('/health', { auth: false });
+    assert.equal(health.status, 200, 'the concurrency slot must be free again');
+  } finally {
+    await ctx.close();
+  }
+});
+
+test('the prune policy is validated before the upload is committed', async () => {
+  // prune=true with no policy used to return 400 *after* storing the backup,
+  // so a retry uploaded a duplicate.
+  const ctx = await setup();
+  try {
+    const res = await ctx.api('/api/v1/backups?name=db%2Fx.bin&prune=true', {
+      method: 'PUT',
+      body: Buffer.from('x'),
+    });
+    assert.equal(res.status, 400);
+    const list = await ctx.api('/api/v1/backups');
+    assert.equal(list.json.count, 0, 'a rejected prune request must not leave a backup behind');
+  } finally {
+    await ctx.close();
+  }
+});
+
+test('health does not expose the backup folder or API host and only answers GET', async () => {
+  const ctx = await setup();
+  try {
+    const res = await ctx.api('/health', { auth: false });
+    assert.equal(res.status, 200);
+    assert.equal(res.json.backupFolder, undefined);
+    assert.equal(res.json.apiHost, undefined);
+    assert.equal(res.json.upstream.lastError, null);
+
+    const post = await ctx.api('/health', { method: 'POST', auth: false });
+    assert.equal(post.status, 401, 'POST /health must not bypass auth');
+
+    const authed = await ctx.api('/api/v1/info');
+    assert.equal(authed.json.bridge.backupFolder, '/Backups');
+  } finally {
+    await ctx.close();
+  }
+});
+
+test('health answers even when the concurrency cap is full', async () => {
+  const ctx = await setup({ maxConcurrentRequests: 1 });
+  try {
+    ctx.mock.delayMs = 400;
+    ctx.mock.delayMethods = ['listfolder'];
+    const slow = ctx.api('/api/v1/backups');
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    const health = await ctx.api('/health', { auth: false });
+    assert.equal(health.status, 200);
+    const probe = await ctx.api('/api/v1/backups');
+    assert.equal(probe.status, 503);
+    await slow;
+  } finally {
+    await ctx.close();
+  }
+});
+
+test('a stalled JSON request body is aborted instead of holding a slot', async () => {
+  // requestTimeout is 0 (large uploads), so a client dribbling bytes on a JSON
+  // endpoint could hold a concurrency slot forever. The body watchdog applies
+  // to JSON reads too.
+  const net = await import('node:net');
+  const ctx = await setup({ maxConcurrentRequests: 1, uploadStallTimeoutMs: 300 });
+  try {
+    const { port } = ctx.app.server.address();
+    const socket = net.connect(port, '127.0.0.1');
+    socket.on('error', () => {});
+    socket.write(
+      'POST /api/v1/retention/plan HTTP/1.1\r\n' +
+        'Host: x\r\n' +
+        `Authorization: Bearer ${TOKEN}\r\n` +
+        'Content-Type: application/json\r\n' +
+        'Content-Length: 100\r\n\r\n{',
+    );
+    await new Promise((resolve) => setTimeout(resolve, 900));
+    const health = await ctx.api('/health', { auth: false });
+    assert.equal(health.status, 200, 'the concurrency slot must be free again');
+    socket.destroy();
+  } finally {
+    await ctx.close();
+  }
+});
+
+test('an internal exception does not reflect its raw message to the client', async () => {
+  const ctx = await setup();
+  try {
+    const original = ctx.app.store.client.listFolder;
+    ctx.app.store.client.listFolder = async () => {
+      throw new Error('ENOENT: /tmp/secret-path/leak');
+    };
+    const res = await ctx.api('/api/v1/backups');
+    assert.equal(res.status, 500);
+    assert.doesNotMatch(res.text, /secret-path/);
+    assert.equal(res.json.error.code, 'internal_error');
+    ctx.app.store.client.listFolder = original;
   } finally {
     await ctx.close();
   }

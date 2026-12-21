@@ -1,6 +1,7 @@
 import { AppError, badRequest, notFound, payloadTooLarge } from '../util/errors.js';
 import { normaliseName } from '../util/bytes.js';
 import { readJson, parseQuery, queryBool } from './respond.js';
+import { redact } from '../util/health.js';
 
 /**
  * Wraps a request body so that a client which stops sending bytes is aborted.
@@ -117,11 +118,25 @@ export function buildRouter({ store, config, logger, startedAt, health }) {
     const snapshot = health
       ? health.snapshot()
       : { status: 'ok', reasons: [], uptimeSeconds: Math.round((Date.now() - startedAt) / 1000) };
+    // /health is unauthenticated. Keep liveness/readiness, but do not expose
+    // the operator's folder layout, API host, or internal error detail.
+    const { upstream, ...rest } = snapshot;
+    const upstreamPublic = upstream
+      ? {
+          lastSuccessAt: upstream.lastSuccessAt,
+          consecutiveFailures: upstream.consecutiveFailures,
+          totalCalls: upstream.totalCalls,
+          totalFailures: upstream.totalFailures,
+          authFailed: upstream.authFailed,
+          lastError: upstream.lastError
+            ? { at: upstream.lastError.at, code: upstream.lastError.code, message: upstream.lastError.message }
+            : null,
+        }
+      : undefined;
     return {
-      ...snapshot,
+      ...rest,
+      ...(upstreamPublic ? { upstream: upstreamPublic } : {}),
       encryption: store.encryptionEnabled,
-      backupFolder: config.backupFolder,
-      apiHost: config.apiHost,
     };
   });
 
@@ -164,7 +179,7 @@ export function buildRouter({ store, config, logger, startedAt, health }) {
   });
 
   // Upload: raw body, name via ?name= or X-Backup-Name header.
-  const uploadHandler = async ({ req, url }) => {
+  const uploadHandler = async ({ req, res, url }) => {
     const q = parseQuery(url);
     const rawName = q.name || req.headers['x-backup-name'];
     if (!rawName) throw badRequest('Missing backup name: pass ?name= or the X-Backup-Name header');
@@ -181,30 +196,55 @@ export function buildRouter({ store, config, logger, startedAt, health }) {
       throw payloadTooLarge(`Upload exceeds the configured limit of ${limit} bytes`);
     }
 
-    const result = await store.upload({
-      name,
-      body: withStallDetection(req, config.server.uploadStallTimeoutMs),
-      size,
-      source: q.source || req.headers['x-backup-source'],
-      note: q.note || req.headers['x-backup-note'],
-      createdAt: q.createdAt || req.headers['x-backup-created-at'],
-      overwrite: queryBool(q.overwrite, true),
-      maxBytes: limit,
-    });
-
-    // Opt-in: prune the uploaded file's own directory after a successful
-    // upload, so a single request can implement "upload and keep last N".
-    if (queryBool(q.prune, false)) {
-      const policy = mergePolicy(config.retention, {
+    // Validate the prune policy before uploading. Doing it afterwards returned
+    // 400 after the backup was already committed, so a retry uploaded a
+    // duplicate and the caller believed the request failed.
+    const wantsPrune = queryBool(q.prune, false);
+    let prunePolicy = null;
+    if (wantsPrune) {
+      prunePolicy = mergePolicy(config.retention, {
         keepLast: q.keepLast,
         keepDays: q.keepDays,
         keepDaily: q.keepDaily,
         keepWeekly: q.keepWeekly,
         keepMonthly: q.keepMonthly,
       });
-      if (!POLICY_KEYS.some((k) => policy[k] > 0)) {
+      if (!POLICY_KEYS.some((k) => prunePolicy[k] > 0)) {
         throw badRequest('prune=true needs at least one keep* value (query or configured default)');
       }
+    }
+
+    // Abort the pCloud upload if the requesting client disconnects, so it
+    // cannot hold a concurrency slot, the metered pipeline, and any plaintext
+    // spool indefinitely. `res.close` fires on normal completion too, hence
+    // the writableFinished guard.
+    const controller = new AbortController();
+    const onResponseClose = () => {
+      if (!res.writableFinished) controller.abort(new Error('client disconnected'));
+    };
+    res.once('close', onResponseClose);
+
+    let result;
+    try {
+      result = await store.upload({
+        name,
+        body: withStallDetection(req, config.server.uploadStallTimeoutMs),
+        size,
+        source: q.source || req.headers['x-backup-source'],
+        note: q.note || req.headers['x-backup-note'],
+        createdAt: q.createdAt || req.headers['x-backup-created-at'],
+        overwrite: queryBool(q.overwrite, true),
+        maxBytes: limit,
+        signal: controller.signal,
+      });
+    } finally {
+      res.off('close', onResponseClose);
+    }
+
+    // Opt-in: prune the uploaded file's own directory after a successful
+    // upload, so a single request can implement "upload and keep last N".
+    if (wantsPrune) {
+      const policy = prunePolicy;
       const dir = name.includes('/') ? name.slice(0, name.lastIndexOf('/')) : '';
       try {
         const pruned = await store.applyRetention(policy, { prefix: dir });
@@ -224,8 +264,9 @@ export function buildRouter({ store, config, logger, startedAt, health }) {
         // The upload is already durable. Reporting a 4xx/5xx here would tell the
         // caller the backup failed, and a retry would upload a duplicate. Prune
         // is best-effort cleanup, so surface the problem without failing.
-        logger?.warn('prune after upload failed', { id: result.id, message: err.message });
-        return { status: 201, body: { ...result, pruneError: err.message } };
+        const safeMessage = redact(err?.message ?? err);
+        logger?.warn('prune after upload failed', { id: result.id, message: safeMessage });
+        return { status: 201, body: { ...result, pruneError: safeMessage } };
       }
     }
     return { status: 201, body: result };
@@ -235,7 +276,24 @@ export function buildRouter({ store, config, logger, startedAt, health }) {
 
   router.get('/api/v1/backups/:id', async ({ params, req, res }) => {
     const fileid = parseFileId(params.id);
+    // Observe the client before the first await. store.open() performs several
+    // round-trips; if the peer disconnects during them, 'close' has already
+    // fired and a listener attached afterwards never runs. The request then
+    // wrote into a destroyed response, waited for a drain that never came, and
+    // held its concurrency slot forever.
+    let clientGone = false;
+    const onEarlyClose = () => {
+      clientGone = true;
+    };
+    res.once('close', onEarlyClose);
+
     const { stream, result, metadata } = await store.open(fileid);
+    if (clientGone || res.destroyed) {
+      res.off('close', onEarlyClose);
+      stream.destroy(new Error('client disconnected'));
+      res.destroy();
+      return null;
+    }
 
     const headers = {
       'Content-Type': 'application/octet-stream',
@@ -264,8 +322,13 @@ export function buildRouter({ store, config, logger, startedAt, health }) {
 
     try {
       for await (const chunk of stream) {
+        if (res.destroyed || res.writableEnded) throw new Error('client disconnected');
         if (!res.write(chunk)) {
           await new Promise((resolve, reject) => {
+            if (res.destroyed) {
+              reject(new Error('client disconnected'));
+              return;
+            }
             const onDrain = () => {
               res.off('close', onClose);
               resolve();
@@ -298,9 +361,7 @@ export function buildRouter({ store, config, logger, startedAt, health }) {
 
   router.get('/api/v1/backups/:id/meta', async ({ params }) => {
     const fileid = parseFileId(params.id);
-    const stat = await store.client.stat(fileid);
-    const meta = stat.metadata;
-    if (!meta || meta.isfolder) throw notFound(`Backup ${fileid} not found`);
+    const meta = await store.statBackup(fileid);
     const out = {
       id: fileid,
       name: meta.name,
@@ -314,7 +375,7 @@ export function buildRouter({ store, config, logger, startedAt, health }) {
       try {
         Object.assign(out, await store.readMetadata(meta));
       } catch (err) {
-        out.metadataError = err.message;
+        out.metadataError = redact(err?.message ?? err);
       }
     }
     return out;
@@ -332,7 +393,7 @@ export function buildRouter({ store, config, logger, startedAt, health }) {
 
   router.get('/api/v1/backups/:id/revisions', async ({ params }) => {
     const fileid = parseFileId(params.id);
-    const payload = await store.client.listRevisions(fileid);
+    const payload = await store.listRevisions(fileid);
     return {
       id: fileid,
       revisions: (payload.revisions ?? []).map((r) => ({
@@ -360,14 +421,14 @@ export function buildRouter({ store, config, logger, startedAt, health }) {
   });
 
   router.post('/api/v1/retention/plan', async ({ req }) => {
-    const body = await readJson(req);
+    const body = await readJson(req, { stallTimeoutMs: config.server.uploadStallTimeoutMs });
     const policy = mergePolicy(config.retention, body.policy ?? body);
     const prefix = body.prefix ? normaliseName(body.prefix) : '';
     return store.planRetention(policy, { prefix });
   });
 
   router.post('/api/v1/retention/apply', async ({ req }) => {
-    const body = await readJson(req);
+    const body = await readJson(req, { stallTimeoutMs: config.server.uploadStallTimeoutMs });
     const policy = mergePolicy(config.retention, body.policy ?? body);
     const prefix = body.prefix ? normaliseName(body.prefix) : '';
     // applyRetention itself refuses a rule-less policy; surfacing it here too

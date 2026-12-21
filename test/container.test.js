@@ -450,6 +450,66 @@ test('non-serialisable metadata is a CryptoError, not a raw TypeError', () => {
   });
 });
 
+test('trailing bytes after the terminator are rejected', async () => {
+  // Appending bytes after a valid container used to be ignored: decryptBuffer
+  // succeeded and verify() reported ok for a tampered object.
+  const container = await encryptBuffer(Buffer.from('hello'), { rawKey: KEY });
+  await assert.rejects(
+    () => decryptBuffer(Buffer.concat([container, Buffer.from('TRAILING')]), { rawKey: KEY }),
+    /Trailing data after container terminator/,
+  );
+  // The unmodified container still decrypts.
+  const ok = await decryptBuffer(container, { rawKey: KEY });
+  assert.equal(ok.plaintext.toString(), 'hello');
+});
+
+test('an abandoned decryption releases its source iterator', async () => {
+  // decryptStream took the source iterator manually and never returned it, so
+  // destroying the stream early left the upstream fetch body/socket open.
+  const container = await encryptBuffer(randomBytes(300 * 1024), { rawKey: KEY, chunkSize: 1024 });
+  let released = false;
+  const source = {
+    [Symbol.asyncIterator]() {
+      let offset = 0;
+      return {
+        next() {
+          if (offset >= container.length) return Promise.resolve({ done: true, value: undefined });
+          const value = container.subarray(offset, offset + 512);
+          offset += 512;
+          return Promise.resolve({ done: false, value });
+        },
+        return() {
+          released = true;
+          return Promise.resolve({ done: true, value: undefined });
+        },
+      };
+    },
+  };
+  const stream = decryptStream(source, { rawKey: KEY });
+  stream.on('error', () => {});
+  for await (const _ of stream) break;
+  stream.destroy();
+  await new Promise((resolve) => setTimeout(resolve, 50));
+  assert.equal(released, true, 'the source iterator must be returned when decryption stops early');
+});
+
+test('concurrent passphrase derivations are serialised without breaking decryption', async () => {
+  // scrypt memory is bounded per derivation; serialising derivations keeps a
+  // parallel listing from multiplying that ceiling. Correctness must not change.
+  const containers = await Promise.all(
+    [0, 1, 2].map((i) =>
+      encryptBuffer(Buffer.from(`secret-${i}`), {
+        passphrase: 'pw',
+        scrypt: { N: 1024, r: 8, p: 1 },
+      }),
+    ),
+  );
+  const results = await Promise.all(
+    containers.map((c) => decryptBuffer(c, { passphrase: 'pw' })),
+  );
+  assert.deepEqual(results.map((r) => r.plaintext.toString()), ['secret-0', 'secret-1', 'secret-2']);
+});
+
 test('readContainerFooter refuses a header that did not come from readContainerMetadata', async () => {
   // setAAD(undefined) throws a TypeError from inside Node's crypto, which is a
   // confusing way to learn the caller passed the wrong object.

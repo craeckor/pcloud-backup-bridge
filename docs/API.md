@@ -193,11 +193,16 @@ Convenience wrappers for Buffers. `decryptBuffer` returns
 
 **`_tokenParam`**: if `auth` is given it is an OAuth token → `access_token=`.
 Otherwise the client logs in with user/password via `getauth` and switches to
-`auth=`. This is not cosmetic: sending an OAuth token as `auth` returns result
-`2000`.
+`auth=`. The global `username`/`password` parameters travel on that `getauth`
+call (pCloud requires them there); they are never sent on later calls, and are
+redacted from any transport error. This is not cosmetic: sending an OAuth token
+as `auth` returns result `2000`.
 
 `apiHost` may include a scheme (`http://…`), which is how tests point it at a
-mock. `scheme` defaults to `https`.
+mock. `scheme` defaults to `https`. A non-loopback `http://` host is refused
+unless `PCLOUD_ALLOW_INSECURE_HTTP` is set, because the pCloud token travels in
+the query string. The download host returned by `getfilelink` must be a
+`pcloud.com`/`pcloudcdn.com` host (or loopback against a loopback API host).
 
 `retryBaseDelayMs` (default 500) makes retry tests deterministic.
 
@@ -350,13 +355,23 @@ Lists backups under the backup folder. With encryption enabled and
 header that cannot be read yields `metadataError` on that entry instead of failing
 the whole listing.
 
-Sorted by name. Single-pass tree walk — the listing is not duplicated in memory.
+`recursive: false` with a nested `prefix` resolves that prefix folder and lists
+its direct children. Sorted by name. Single-pass tree walk — the listing is not
+duplicated in memory.
 
 ### `open(fileid) → { stream, result?, metadata }`
 
 Opens a backup for reading. In encrypted mode `stream` is already plaintext and
 `result` is the settling promise. `metadata.size` is the plaintext size, resolved
 via `readMetadata` (cached), so the HTTP layer can send `Content-Length`.
+
+`open`/`remove`/`verify`/`statBackup`/`listRevisions` first prove the fileid is
+inside `backupFolder` (`_assertInBackupFolder`), so a token holder cannot reach
+objects elsewhere in the pCloud account. Files outside the folder 404.
+
+`readMetadata` fetches a 64 KiB header probe; when the header's metadata length
+exceeds the probe (up to the 1 MiB writer limit) it fetches the exact remaining
+header length.
 
 ### `verify(fileid) → { id, ok, size, sha256, encrypted }`
 
@@ -381,7 +396,8 @@ deliberately. The retention plan reports them separately as `unreadable[]`.
 
 `planRetention` groups by directory, sorts newest-first, applies
 `selectByPolicy`, and returns `{ policy, total, keep, remove[], unreadable[] }`
-**without mutating anything**. `applyRetention` deletes in a bounded parallel
+**without mutating anything**. Both `planRetention` and `applyRetention` refuse
+a rule-less policy. `applyRetention` deletes in a bounded parallel
 pool (`metadataConcurrency`), collecting `deleted[]` and `failed[]` so one
 failure does not abort the run.
 
@@ -421,7 +437,9 @@ expose every backup.
 Behaviour worth knowing:
 
 - **`/health` is public** and bypasses auth, so health checks work without a
-  token.
+  token. It answers `GET`/`HEAD` only, does not consume a concurrency slot, and
+  omits the backup folder, API host, and internal error detail (use the
+  authenticated `/api/v1/info`).
 - **Concurrency cap**: over `BRIDGE_MAX_CONCURRENT_REQUESTS` returns `503` with
   `Retry-After: 1` rather than queueing.
 - **Health status → HTTP code**: `ok`/`degraded` → 200, `error` → 503.

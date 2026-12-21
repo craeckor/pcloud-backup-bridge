@@ -3,22 +3,45 @@ import { AppError, badRequest, payloadTooLarge } from '../util/errors.js';
  * Reads a request body into a Buffer with a size cap.
  * The default cap keeps a stray large body from being buffered into memory.
  */
-export async function readBody(req, { limit = 1024 * 1024 } = {}) {
+export async function readBody(req, { limit = 1024 * 1024, stallTimeoutMs = 120_000 } = {}) {
   const chunks = [];
   let total = 0;
-  for await (const chunk of req) {
-    total += chunk.length;
-    if (limit > 0 && total > limit) {
-      throw payloadTooLarge(`Request body exceeds ${limit} bytes`);
+  let timer = null;
+  let stalled = null;
+  const clear = () => {
+    if (timer) clearTimeout(timer);
+    timer = null;
+  };
+  const arm = () => {
+    if (!stallTimeoutMs || stallTimeoutMs <= 0) return;
+    clear();
+    timer = setTimeout(() => {
+      stalled = new Error(`request body stalled: no data for ${stallTimeoutMs}ms`);
+      req.destroy(stalled);
+    }, stallTimeoutMs);
+    timer.unref?.();
+  };
+  arm();
+  try {
+    for await (const chunk of req) {
+      arm();
+      total += chunk.length;
+      if (limit > 0 && total > limit) {
+        throw payloadTooLarge(`Request body exceeds ${limit} bytes`);
+      }
+      chunks.push(chunk);
     }
-    chunks.push(chunk);
+  } catch (err) {
+    throw stalled ?? err;
+  } finally {
+    clear();
   }
   return Buffer.concat(chunks);
 }
 
 /** Reads and parses a JSON body. Returns {} for empty bodies. */
-export async function readJson(req, { limit = 1024 * 1024 } = {}) {
-  const buf = await readBody(req, { limit });
+export async function readJson(req, { limit = 1024 * 1024, stallTimeoutMs } = {}) {
+  const buf = await readBody(req, { limit, ...(stallTimeoutMs !== undefined ? { stallTimeoutMs } : {}) });
   if (buf.length === 0) return {};
   try {
     const parsed = JSON.parse(buf.toString('utf8'));
@@ -52,13 +75,20 @@ export function sendJson(res, status, payload, headers = {}) {
 
 /** Sends an error response derived from an AppError (or a generic 500). */
 export function sendError(res, err, logger) {
+  // Non-AppError messages routinely contain filesystem paths or upstream URLs.
+  // Return a generic message to the caller and log the detail instead.
   const appErr =
     err instanceof AppError
       ? err
-      : new AppError(err?.message || 'Internal error', { status: 500, code: 'internal_error' });
+      : new AppError('Internal error', { status: 500, code: 'internal_error' });
 
   if (appErr.status >= 500) {
-    logger?.error('Request failed', { code: appErr.code, message: appErr.message, stack: err?.stack });
+    logger?.error('Request failed', {
+      code: appErr.code,
+      message: appErr.message,
+      cause: err instanceof AppError ? undefined : err?.message,
+      stack: err?.stack,
+    });
   } else {
     logger?.debug('Request rejected', { code: appErr.code, message: appErr.message });
   }
@@ -67,7 +97,7 @@ export function sendError(res, err, logger) {
     res.destroy();
     return;
   }
-  sendJson(res, appErr.status, appErr.toJSON());
+  sendJson(res, appErr.status, appErr.toJSON(), appErr.status === 413 ? { Connection: 'close' } : {});
 }
 
 /** Parses a query string into a plain object (last value wins). */

@@ -332,6 +332,40 @@ test('CLI: missing credentials produce a clear error', async () => {
   }
 });
 
+test('CLI: boolean flags do not swallow positional arguments', async () => {
+  const h = await startCliHarness();
+  try {
+    const payload = Buffer.from('flag-order');
+    const src = await h.write('flag-order.bin', payload);
+    // `--json` before the path, and `--json` before the download arguments.
+    const up = await h.run(['upload', '--json', src, '--name=db/flag-order.bin']);
+    assert.equal(up.code, 0, up.stderr);
+    const uploaded = JSON.parse(up.stdout);
+    assert.equal(uploaded.name, 'db/flag-order.bin');
+
+    const dest = join(h.dir, 'flag-order-restored.bin');
+    const dl = await h.run(['download', '--json', String(uploaded.id), dest]);
+    assert.equal(dl.code, 0, dl.stderr);
+    assert.ok((await h.read('flag-order-restored.bin')).equals(payload));
+  } finally {
+    await h.close();
+  }
+});
+
+test('CLI: global options may appear before the command', async () => {
+  const h = await startCliHarness();
+  try {
+    const src = await h.write('pre-flag.bin', Buffer.from('pre'));
+    const up = await h.run(['upload', src, '--name=db/pre-flag.bin']);
+    assert.equal(up.code, 0, up.stderr);
+    const listed = await h.run(['--json', 'list']);
+    assert.equal(listed.code, 0, listed.stderr);
+    assert.equal(JSON.parse(listed.stdout).count, 1);
+  } finally {
+    await h.close();
+  }
+});
+
 test('CLI: unknown command exits with code 2', async () => {
   const h = await startCliHarness();
   try {

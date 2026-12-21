@@ -56,14 +56,22 @@ jobs:
       - name: Check every source file parses
         run: |
           npm run check
-          for f in src/*.js src/*/*.js bin/*.js test/*.js; do
+          shopt -s nullglob
+          for f in src/*.js src/*/*.js bin/*.js test/*.js tools/*.mjs test/scripts/*.mjs; do
             node --check "$f"
           done
 
       - name: Check the shell scripts parse and have no CRLF
         run: |
-          for f in deploy/pcloud-backup.openrc; do
+          shopt -s nullglob
+          for f in deploy/*.openrc deploy/*.sh scripts/*.sh; do
             bash -n "$f"
+            if [ "$(tr -cd '\r' < "$f" | wc -c)" -ne 0 ]; then
+              echo "CRLF line endings in $f" >&2
+              exit 1
+            fi
+          done
+          for f in deploy/*.service; do
             if [ "$(tr -cd '\r' < "$f" | wc -c)" -ne 0 ]; then
               echo "CRLF line endings in $f" >&2
               exit 1

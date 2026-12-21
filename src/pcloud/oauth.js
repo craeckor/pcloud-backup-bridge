@@ -60,7 +60,7 @@ export async function runCodeFlow({
   clientSecret,
   port = 53682,
   host = '127.0.0.1',
-  state = 'pcb',
+  state,
   timeoutMs = 300_000,
   apiHost,
   onUrl = (url) => process.stdout.write(`Open this URL to authorize:\n\n${url}\n\n`),
@@ -73,7 +73,11 @@ export async function runCodeFlow({
   }
 
   const redirectUri = `http://${host}:${port}/callback`;
-  const url = authorizeUrl({ clientId, redirectUri, responseType: 'code', state });
+  // A random per-attempt state, not a constant. A fixed state lets any web
+  // page the operator has open during login complete the redirect with an
+  // attacker's code (login CSRF).
+  const expectedState = state || randomBytes(16).toString('hex');
+  const url = authorizeUrl({ clientId, redirectUri, responseType: 'code', state: expectedState });
 
   const result = await new Promise((resolve, reject) => {
     let settled = false;
@@ -81,6 +85,20 @@ export async function runCodeFlow({
       const reqUrl = new URL(req.url, `http://${host}:${port}`);
       if (reqUrl.pathname !== '/callback') {
         res.writeHead(404).end('not found');
+        return;
+      }
+      // Only accept a callback addressed to this listener; a DNS-rebinding
+      // page can otherwise direct a request to 127.0.0.1 with another Host.
+      const hostHeader = String(req.headers.host || '').toLowerCase();
+      const allowedHost = new Set([
+        `${host}:${port}`.toLowerCase(),
+        `localhost:${port}`,
+        `127.0.0.1:${port}`,
+        `[::1]:${port}`,
+      ]);
+      if (!allowedHost.has(hostHeader)) {
+        res.writeHead(400, { 'Content-Type': 'text/plain' }).end('Invalid host.');
+        fail(new AppError('OAuth callback came with an unexpected Host header', { status: 400, code: 'bad_request' }));
         return;
       }
       const code = reqUrl.searchParams.get('code');
@@ -93,7 +111,7 @@ export async function runCodeFlow({
         fail(new AppError('pCloud did not return an authorization code', { status: 400, code: 'bad_request' }));
         return;
       }
-      if (returnedState !== state) {
+      if (returnedState !== expectedState) {
         res.writeHead(400, { 'Content-Type': 'text/plain' }).end('State mismatch.');
         fail(new AppError('OAuth state mismatch', { status: 400, code: 'bad_request' }));
         return;
@@ -228,7 +246,8 @@ export function parseRedirectInput(input) {
         ? new URL(cleaned).searchParams
         : new URLSearchParams(cleaned.replace(/^\?/, ''));
     } catch {
-      throw new AppError(`Could not parse the pasted value as a URL: ${cleaned.slice(0, 120)}`, {
+      // Do not echo the pasted URL: it contains the one-time authorization code.
+      throw new AppError('Could not parse the pasted value as a URL', {
         status: 400,
         code: 'bad_request',
       });

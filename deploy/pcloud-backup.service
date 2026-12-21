@@ -20,6 +20,9 @@ Environment=TMPDIR=/var/lib/pcloud-backup
 ExecStart=/usr/bin/node /opt/pcloud-backup/bin/pcloud-backup.js serve
 Restart=on-failure
 RestartSec=5s
+# The bridge drains in-flight transfers for up to 120 s on stop; keep systemd's
+# default 90 s stop timeout from SIGKILLing it mid-upload.
+TimeoutStopSec=130
 
 # Hardening
 NoNewPrivileges=true

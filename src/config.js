@@ -28,17 +28,34 @@ export function parseDotEnv(text) {
     let value = withoutExport.slice(eq + 1).trim();
 
     if (value.startsWith('"')) {
-      const end = value.lastIndexOf('"');
-      if (end > 0) {
-        value = value
-          .slice(1, end)
-          .replace(/\\n/g, '\n')
-          .replace(/\\r/g, '\r')
-          .replace(/\\t/g, '\t')
-          .replace(/\\\\/g, '\\');
+      // Decode escapes left-to-right in one pass. Replacing `\\n` before `\\\\`
+      // turned a literal Windows path like "c:\\new\\pass" into a newline, and
+      // lastIndexOf('"') picked the quote from a trailing `# "comment"` instead
+      // of the closing quote.
+      let out = '';
+      let closed = false;
+      for (let i = 1; i < value.length; i += 1) {
+        const ch = value[i];
+        if (ch === '\\' && i + 1 < value.length) {
+          const next = value[i + 1];
+          if (next === 'n') out += '\n';
+          else if (next === 'r') out += '\r';
+          else if (next === 't') out += '\t';
+          else if (next === '\\') out += '\\';
+          else if (next === '"') out += '"';
+          else out += next;
+          i += 1;
+          continue;
+        }
+        if (ch === '"') {
+          closed = true;
+          break;
+        }
+        out += ch;
       }
+      if (closed) value = out;
     } else if (value.startsWith("'")) {
-      const end = value.lastIndexOf("'");
+      const end = value.indexOf("'", 1);
       if (end > 0) value = value.slice(1, end);
     } else {
       const hash = value.search(/\s#/);
@@ -59,7 +76,41 @@ export function parseDotEnv(text) {
  * @returns {{loaded:boolean, path:string, keys:string[]}}
  */
 export function loadDotEnv({ path, required = false } = {}) {
-  const file = path ? resolve(path) : resolve(process.cwd(), '.env');
+  // Precedence (highest first): real environment variables, the file passed
+  // with --env, ./.env. Merge in ascending priority, then apply only to keys
+  // that are genuinely unset (or empty) in the real environment.
+  const cwdFile = resolve(process.cwd(), '.env');
+  const explicitFile = path ? resolve(path) : null;
+  const ordered = explicitFile && explicitFile !== cwdFile ? [cwdFile, explicitFile] : [explicitFile || cwdFile];
+
+  const merged = new Map();
+  let loaded = false;
+  let loadedPath = ordered[0];
+  for (const file of ordered) {
+    const isExplicit = file === explicitFile;
+    const result = readEnvFile(file, { required: isExplicit && required });
+    if (!result.loaded) continue;
+    loaded = true;
+    loadedPath = file;
+    for (const [key, value] of Object.entries(result.values)) merged.set(key, value);
+  }
+  if (!loaded) return { loaded: false, path: loadedPath, keys: [] };
+
+  const keys = [];
+  for (const [key, value] of merged) {
+    // Empty string counts as unset, matching the historic behaviour: a shell
+    // that exports `PCLOUD_AUTH=` would otherwise shadow .env.
+    const current = process.env[key];
+    if (current === undefined || current.trim() === '') {
+      process.env[key] = value;
+      keys.push(key);
+    }
+  }
+  return { loaded: true, path: loadedPath, keys };
+}
+
+/** Parses one env file and returns its key/value pairs. */
+function readEnvFile(file, { required = false } = {}) {
   let text;
   try {
     text = readFileSync(file, 'utf8');
@@ -70,22 +121,9 @@ export function loadDotEnv({ path, required = false } = {}) {
         code: 'invalid_config',
       });
     }
-    return { loaded: false, path: file, keys: [] };
+    return { loaded: false, path: file, values: {} };
   }
-  const parsed = parseDotEnv(text);
-  const keys = [];
-  for (const [key, value] of Object.entries(parsed)) {
-    // An empty string is treated as "unset": a shell that exports
-    // `PCLOUD_AUTH=` (or a systemd `Environment=PCLOUD_AUTH=` line) would
-    // otherwise silently shadow the .env value and the operator sees
-    // "no credentials configured" while a perfectly good .env sits unread.
-    const current = process.env[key];
-    if (current === undefined || current.trim() === '') {
-      process.env[key] = value;
-      keys.push(key);
-    }
-  }
-  return { loaded: true, path: file, keys };
+  return { loaded: true, path: file, values: parseDotEnv(text) };
 }
 
 function bool(value, fallback = false) {
@@ -129,8 +167,11 @@ function int(value, fallback) {
 }
 
 function normaliseFolder(folder) {
-  if (!folder) return '/Backups';
+  if (folder === undefined || folder === null) return '/Backups';
   let out = String(folder).trim().replace(/\\/g, '/');
+  // Whitespace-only is unset, never the pCloud root. Treating it as '/' made
+  // listing and retention operate on the whole account.
+  if (!out) return '/Backups';
   if (!out.startsWith('/')) out = `/${out}`;
   out = out.replace(/\/+$/, '');
   return out === '' ? '/' : out;
@@ -146,8 +187,8 @@ function normaliseFolder(folder) {
  *   credential is not an error. Used by `login`, which exists to obtain one.
  */
 export function loadConfig(env = process.env, { requireCredentials = true } = {}) {
-  const location = (env.PCLOUD_LOCATION || '').toLowerCase();
-  let apiHost = env.PCLOUD_API_HOST || LOCATION_HOSTS[location] || '';
+  const location = String(env.PCLOUD_LOCATION || '').trim().toLowerCase();
+  let apiHost = String(env.PCLOUD_API_HOST || '').trim() || LOCATION_HOSTS[location] || '';
   if (!apiHost) {
     // Default to the US host when nothing else is configured.
     apiHost = LOCATION_HOSTS.us;
@@ -156,6 +197,24 @@ export function loadConfig(env = process.env, { requireCredentials = true } = {}
   const schemeMatch = /^(https?):\/\//i.exec(apiHost);
   const scheme = schemeMatch ? schemeMatch[1].toLowerCase() : 'https';
   apiHost = apiHost.replace(/^https?:\/\//i, '').replace(/\/+$/, '');
+  if (!apiHost || /\s/.test(apiHost)) {
+    throw new AppError('PCLOUD_API_HOST must be a hostname (without spaces)', {
+      status: 500,
+      code: 'invalid_config',
+    });
+  }
+  if (scheme === 'http' && !env.PCLOUD_ALLOW_INSECURE_HTTP) {
+    // pCloud carries the token in the query string, so plain http exposes it
+    // to every intermediary. Loopback is still allowed for local proxies/tests.
+    const hostOnly = apiHost.replace(/:\d+$/, '').replace(/^\[|\]$/g, '').toLowerCase();
+    const loopback = hostOnly === 'localhost' || hostOnly === '::1' || hostOnly.startsWith('127.');
+    if (!loopback) {
+      throw new AppError(
+        'PCLOUD_API_HOST cannot use http:// for a non-loopback host: the pCloud token travels in the query string',
+        { status: 500, code: 'invalid_config' },
+      );
+    }
+  }
 
   const auth = env.PCLOUD_AUTH || env.PCLOUD_ACCESS_TOKEN || '';
   const username = env.PCLOUD_USERNAME || '';
@@ -164,6 +223,9 @@ export function loadConfig(env = process.env, { requireCredentials = true } = {}
   const encryptionKey = env.PCLOUD_ENCRYPTION_KEY || '';
   const passphrase = env.PCLOUD_ENCRYPTION_PASSPHRASE || '';
 
+  if (location && location !== 'us' && location !== 'eu') {
+    throw new AppError('PCLOUD_LOCATION must be "us" or "eu"', { status: 500, code: 'invalid_config' });
+  }
   const config = {
     apiHost,
     scheme,

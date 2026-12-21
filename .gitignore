@@ -11,6 +11,8 @@ test/scripts/acceptance.sh
 Thumbs.db
 coverage/
 dist/
+# Docker bind-mount for the plaintext upload spool (up to 16 GiB).
+/spool/
 # Local test fixtures: a real ZIP and the pCloud app credentials used to upload
 # it during the manual round-trip test.
 test-upload/

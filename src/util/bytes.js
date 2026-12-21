@@ -38,11 +38,13 @@ export function normaliseName(name) {
       throw badRequest('Backup name must not contain control characters');
     }
     // Traversal is checked BEFORE stripping trailing dots, otherwise ".."
-    // collapses to "" and slips through.
+    // collapses to "" and slips through. ".. " (or "...") must be rejected too:
+    // Windows drops trailing dots/spaces, so it is the same traversal segment.
     if (rawPart === '..') throw badRequest('Backup name must not contain ".." segments');
     // Windows silently drops a trailing dot or space, so "x." and "x " become
     // "x" on restore — a different file than the one that was backed up.
     const part = rawPart.replace(/[. ]+$/, '');
+    if (part === '..') throw badRequest('Backup name must not contain ".." segments');
     if (part === '' || part === '.') continue;
     if (WINDOWS_RESERVED.test(part)) {
       throw badRequest(`Backup name segment "${part}" is reserved on Windows`);

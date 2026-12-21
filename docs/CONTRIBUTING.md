@@ -383,6 +383,50 @@ the upload had already started.
 
 ---
 
+### 36. Fileids are scoped to the backup folder
+
+`open`/`remove`/`verify`/`statBackup`/`listRevisions` call
+`_assertInBackupFolder` before acting. The HTTP API accepts raw fileids, so
+without this a token holder (or a guessed sequential id) could read, stat, list
+revisions of, or delete any file anywhere in the pCloud account.
+
+---
+
+### 37. A client disconnect never wedges a request
+
+The download handler registers its `close` observer before `store.open()`
+(several round-trips), an upload derives an `AbortSignal` from `res.close`,
+`decryptStream` returns its source iterator in `finally`, and a container with
+bytes after its terminator is rejected. Otherwise a disconnected peer could hold
+a concurrency slot or an upstream socket indefinitely.
+
+---
+
+### 38. Header reads adapt to metadata size
+
+The writer allows up to 1 MiB of metadata, while the probe is 64 KiB. When the
+header's metadata length exceeds the probe, `readMetadata` re-fetches the exact
+header length rather than reporting `Container header is truncated` for a valid
+object.
+
+---
+
+### 39. scrypt derivations are serialised process-wide
+
+The per-derivation ceiling stays 1 GiB (so existing containers remain readable),
+but parallel derivations are serialised so a listing cannot multiply that
+ceiling by `metadataConcurrency`. No format or key-derivation change.
+
+---
+
+### 40. `/health` exposes liveness, not configuration
+
+The endpoint is unauthenticated. It omits the backup folder, API host, and
+internal error detail, answers only `GET`/`HEAD`, and does not consume a
+concurrency slot (so traffic cannot make the container look unhealthy).
+
+---
+
 ## Adding an HTTP endpoint
 
 1. Add the route in `buildRouter` ([src/http/router.js](../src/http/router.js)).

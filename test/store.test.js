@@ -897,6 +897,11 @@ test('legacy getauth tokens are sent as auth', async () => {
     // The mock returns its configured token from userinfo?getauth=1.
     mock.calls.length = 0;
     await client.userinfo();
+    const login = mock.calls.find((c) => c.method === 'userinfo' && c.query.getauth);
+    // pCloud login parameters are global and must be sent on the getauth call;
+    // omitting them made username/password login fail with result 1000.
+    assert.equal(login.query.username, 'user');
+    assert.equal(login.query.password, 'pass');
     const call = mock.calls.findLast((c) => c.method === 'userinfo');
     assert.equal(call.query.auth, 'legacy-token');
     assert.equal(call.query.access_token, undefined);
@@ -1061,6 +1066,9 @@ test('the orphan sweep removes stale spools and keeps live ones', async () => {
   const stale = await mkdtemp(join(tmpdir(), 'pcb-upload-'));
   writeFileSync(join(stale, 'payload'), Buffer.alloc(4096));
   const old = new Date(Date.now() - 48 * 3600_000);
+  // Age the payload as well as the directory: the sweep uses the payload's
+  // mtime, because a directory's mtime does not move while bytes are appended.
+  utimesSync(join(stale, 'payload'), old, old);
   utimesSync(stale, old, old);
 
   const fresh = await mkdtemp(join(tmpdir(), 'pcb-upload-'));
@@ -1168,6 +1176,114 @@ test('retention deletes in a bounded pool and reports each outcome', async () =>
     assert.deepEqual(result.failed, []);
     const remaining = await store.list({ prefix: 'prune', withMetadata: false });
     assert.equal(remaining.length, 2, 'newest two must survive');
+  } finally {
+    await mock.close();
+  }
+});
+
+test('metadata larger than the old 64 KiB probe still lists and downloads', async () => {
+  // The writer allows up to 1 MiB of metadata but readMetadata fetched only
+  // 64 KiB, so a valid backup with a long note was reported as unreadable.
+  const { mock, store } = await setup();
+  try {
+    const payload = randomBytes(1024);
+    const result = await store.upload({
+      name: 'bigmeta.bin',
+      body: Readable.from([payload]),
+      size: payload.length,
+      note: 'n'.repeat(70 * 1024),
+    });
+    const fresh = new BackupStore({
+      client: store.client,
+      backupFolder: '/Backups',
+      encryption: store.encryption,
+      logger: silentLogger,
+      cache: new MetadataCache(),
+      chunkSize: 64 * 1024,
+    });
+    const listed = await fresh.list();
+    assert.equal(listed.length, 1);
+    assert.equal(listed[0].metadataError, undefined);
+    assert.equal(listed[0].plaintextSize, payload.length);
+    assert.equal(listed[0].note, 'n'.repeat(70 * 1024));
+
+    const opened = await fresh.open(result.id);
+    assert.equal(opened.metadata.size, payload.length);
+    assert.ok((await collect(opened.stream)).equals(payload));
+  } finally {
+    await mock.close();
+  }
+});
+
+test('non-recursive listing with a nested prefix returns that folder children', async () => {
+  const { mock, store } = await setup();
+  try {
+    await store.upload({ name: 'db/x.bin', body: Readable.from([Buffer.from('x')]) });
+    await store.upload({ name: 'db/sub/y.bin', body: Readable.from([Buffer.from('y')]) });
+    const db = await store.list({ prefix: 'db', recursive: false, withMetadata: false });
+    assert.deepEqual(db.map((b) => b.name), ['db/x.bin']);
+    const missing = await store.list({ prefix: 'nope', recursive: false, withMetadata: false });
+    assert.deepEqual(missing, []);
+  } finally {
+    await mock.close();
+  }
+});
+
+test('fileids outside the backup folder are refused for read, stat, revisions and delete', async () => {
+  // The API accepts raw fileids; without a scope check a token holder could
+  // reach any object anywhere in the account.
+  const { mock, store } = await setup();
+  try {
+    const outsideId = mock.nextFileId++;
+    const now = new Date(0).toUTCString();
+    mock.files.set(outsideId, {
+      fileid: outsideId,
+      name: 'private.txt',
+      folderid: 0,
+      data: Buffer.from('not a backup'),
+      created: now,
+      modified: now,
+      hash: 0,
+    });
+    await assert.rejects(() => store.open(outsideId), (err) => err.status === 404);
+    await assert.rejects(() => store.statBackup(outsideId), (err) => err.status === 404);
+    await assert.rejects(() => store.listRevisions(outsideId), (err) => err.status === 404);
+    await assert.rejects(() => store.remove(outsideId), (err) => err.status === 404);
+    assert.equal(mock.files.has(outsideId), true, 'the outside file must not be deleted');
+
+    const inside = await store.upload({ name: 'db/ok.bin', body: Readable.from([Buffer.from('ok')]) });
+    assert.ok(await store.statBackup(inside.id));
+    await store.remove(inside.id);
+  } finally {
+    await mock.close();
+  }
+});
+
+test('a stale folder id is invalidated when pCloud says it no longer exists', async () => {
+  const { mock, store } = await setup();
+  try {
+    await store.upload({ name: 'db/one.bin', body: Readable.from([Buffer.from('1')]) });
+    const staleIds = [...mock.folders.values()].filter((f) => f.name === 'db').map((f) => f.folderid);
+    for (const id of staleIds) mock.folders.delete(id);
+    mock.failNext = null;
+    // pCloud answers 2005 for the cached folder id; the store must drop the
+    // cache and recreate the folder instead of failing every later upload.
+    const result = await store.upload({ name: 'db/two.bin', body: Readable.from([Buffer.from('2')]) });
+    assert.equal(result.name, 'db/two.bin');
+  } finally {
+    await mock.close();
+  }
+});
+
+test('retention plan refuses a rule-less policy like apply does', async () => {
+  const { mock, store } = await setup();
+  try {
+    await store.upload({ name: 'db/a.bin', body: Readable.from([Buffer.from('a')]) });
+    await store.upload({ name: 'db/b.bin', body: Readable.from([Buffer.from('b')]) });
+    await assert.rejects(
+      () => store.planRetention({ keepLast: 0, keepDays: 0, keepDaily: 0, keepWeekly: 0, keepMonthly: 0 }),
+      /no rules/,
+    );
   } finally {
     await mock.close();
   }

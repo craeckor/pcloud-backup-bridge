@@ -180,7 +180,9 @@ In-memory `files` and `folders` maps, a `calls[]` log, and:
 | `delayMs` + `delayMethods` | hold a request open (concurrency-cap tests) |
 | `handleDownload` at `/download/:id` | serves links on the same server, including `Range` |
 | `closeAllConnections?.()` in `close()` | **required** — see the flakiness note |
-| both `auth` and `access_token` accepted | so token-parameter bugs are not masked |
+| both `auth` and `access_token` accepted | the mock accepts either, so tests must assert which parameter `PCloudClient` actually sends (`store.test.js` does) |
+| `getauth` login requires `username`/`password` | mirrors pCloud's global login parameters |
+| `listenOnFetchablePort` | retries `listen(0)` if the OS picks a port `fetch` refuses ("bad port") |
 
 ### `times` and retries
 
@@ -201,6 +203,12 @@ Always `await mock.close()`. It calls `server.closeAllConnections()` before
 closing, because Node's keep-alive sockets otherwise keep the listener alive and
 a later test's ephemeral port can collide with a stale connection, producing
 intermittent `fetch failed`. If you add a new server helper, copy that pattern.
+
+A second cause of intermittent `fetch failed` is in the error's cause:
+`bad port`. The Fetch spec forbids a fixed list of ports (6000, 6665–6669,
+10080, …), and Windows' default dynamic range starts at 1024, so `listen(0)`
+occasionally returns one and undici refuses to connect. Both the mock and
+`http.test.js` bind through `listenOnFetchablePort()` to avoid it.
 
 ### Deterministic retries
 

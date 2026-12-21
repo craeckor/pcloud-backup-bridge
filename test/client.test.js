@@ -141,3 +141,43 @@ test('a normal getfilelink response still builds the expected URL', () => {
   const url = client.downloadUrl({ hosts: ['c35.pcloud.com'], path: '/path/file.bin' }, 1);
   assert.equal(url, 'https://c35.pcloud.com/path/file.bin');
 });
+
+test('a download host outside pCloud is refused (SSRF)', () => {
+  const client = new PCloudClient({ apiHost: 'api.pcloud.com', auth: 't', fetchImpl: async () => {}, logger: silentLogger });
+  for (const host of ['169.254.169.254', 'internal:8080', 'evil.com', 'pcloud.com.evil.com']) {
+    assert.throws(
+      () => client.downloadUrl({ hosts: [host], path: '/x' }, 1),
+      /outside pcloud\.com/,
+      host,
+    );
+  }
+  assert.equal(
+    client.downloadUrl({ hosts: ['c1.pcloudcdn.com'], path: '/x' }, 1),
+    'https://c1.pcloudcdn.com/x',
+  );
+});
+
+test('an uploadFile transport error never echoes the token URL', async () => {
+  const client = new PCloudClient({
+    apiHost: 'api.pcloud.com',
+    auth: 'SUPERSECRET',
+    logger: silentLogger,
+    fetchImpl: async () => {
+      throw new Error('Failed to parse URL from https://api.pcloud.com/uploadfile?access_token=SUPERSECRET');
+    },
+  });
+  await assert.rejects(
+    () =>
+      client.uploadFile({
+        folderid: 0,
+        filename: 'x.bin',
+        body: Readable.from([Buffer.from('x')]),
+        size: 1,
+      }),
+    (err) => {
+      assert.doesNotMatch(err.message, /SUPERSECRET/);
+      assert.equal(JSON.stringify(err.details ?? {}).includes('SUPERSECRET'), false);
+      return true;
+    },
+  );
+});

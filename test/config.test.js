@@ -328,6 +328,34 @@ test('loadDotEnv does not overwrite existing environment variables', () => {
   }
 });
 
+test('loadDotEnv layers --env over ./.env with real env still winning', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'pcb-dotenv-layer-'));
+  const cwdFile = join(dir, '.env');
+  const explicit = join(dir, 'explicit.env');
+  writeFileSync(cwdFile, 'PCB_LAYER_A=cwd\nPCB_LAYER_B=cwd\nPCB_LAYER_C=cwd\n');
+  writeFileSync(explicit, 'PCB_LAYER_A=explicit\nPCB_LAYER_B=explicit\n');
+  const saved = { ...process.env };
+  const prevCwd = process.cwd();
+  try {
+    process.chdir(dir);
+    delete process.env.PCB_LAYER_A;
+    delete process.env.PCB_LAYER_B;
+    process.env.PCB_LAYER_C = 'real-env';
+    const result = loadDotEnv({ path: explicit });
+    assert.equal(process.env.PCB_LAYER_A, 'explicit', '--env must win over ./.env');
+    assert.equal(process.env.PCB_LAYER_B, 'explicit');
+    assert.equal(process.env.PCB_LAYER_C, 'real-env', 'a real env var must win over both files');
+    assert.equal(result.loaded, true);
+  } finally {
+    process.chdir(prevCwd);
+    for (const k of ['PCB_LAYER_A', 'PCB_LAYER_B', 'PCB_LAYER_C']) {
+      if (saved[k] === undefined) delete process.env[k];
+      else process.env[k] = saved[k];
+    }
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test('loadDotEnv tolerates a missing file unless required', () => {
   const missing = join(tmpdir(), 'pcb-definitely-missing', '.env');
   const result = loadDotEnv({ path: missing });
@@ -380,6 +408,47 @@ test('health stale window is bounded so the watchdog cannot be disabled', () => 
     /must not exceed 86400000/,
   );
   assert.equal(loadConfig({ ...baseEnv, BRIDGE_HEALTH_STALE_MS: '60000' }).health.staleAfterMs, 60_000);
+});
+
+test('a whitespace-only backup folder is unset, not the pCloud root', () => {
+  // '   ' trimmed to '' then became '/', so listing/retention operated on the
+  // entire account root instead of the configured backup folder.
+  assert.equal(loadConfig({ ...baseEnv, PCLOUD_BACKUP_FOLDER: '   ' }).backupFolder, '/Backups');
+  assert.equal(loadConfig({ ...baseEnv, PCLOUD_BACKUP_FOLDER: '' }).backupFolder, '/Backups');
+  assert.equal(loadConfig({ ...baseEnv, PCLOUD_BACKUP_FOLDER: '/' }).backupFolder, '/');
+});
+
+test('location and api host are trimmed and validated', () => {
+  assert.equal(loadConfig({ ...baseEnv, PCLOUD_LOCATION: 'eu ' }).apiHost, 'eapi.pcloud.com');
+  assert.equal(loadConfig({ ...baseEnv, PCLOUD_LOCATION: ' EU' }).location, 'eu');
+  assert.throws(() => loadConfig({ ...baseEnv, PCLOUD_LOCATION: 'mars' }), /PCLOUD_LOCATION/);
+  assert.equal(loadConfig({ ...baseEnv, PCLOUD_API_HOST: '  api-ams1.pcloud.com  ' }).apiHost, 'api-ams1.pcloud.com');
+  assert.equal(loadConfig({ ...baseEnv, PCLOUD_API_HOST: '   ' }).apiHost, 'api.pcloud.com');
+  assert.throws(() => loadConfig({ ...baseEnv, PCLOUD_API_HOST: 'api pcloud.com' }), /PCLOUD_API_HOST/);
+});
+
+test('a non-loopback http API host is refused unless explicitly allowed', () => {
+  // The pCloud token travels in the query string, so plain http exposes it.
+  assert.throws(
+    () => loadConfig({ ...baseEnv, PCLOUD_API_HOST: 'http://api.pcloud.com' }),
+    /cannot use http/,
+  );
+  assert.equal(
+    loadConfig({ ...baseEnv, PCLOUD_API_HOST: 'http://api.pcloud.com', PCLOUD_ALLOW_INSECURE_HTTP: '1' }).scheme,
+    'http',
+  );
+  // Loopback stays allowed for local proxies and tests.
+  assert.equal(loadConfig({ ...baseEnv, PCLOUD_API_HOST: 'http://127.0.0.1:9000' }).apiHost, '127.0.0.1:9000');
+  assert.equal(loadConfig({ ...baseEnv, PCLOUD_API_HOST: 'http://localhost:9000' }).scheme, 'http');
+});
+
+test('parseDotEnv decodes double-quoted escapes in one pass', () => {
+  // Replacing \\n before \\\\ turned a literal Windows path into a newline, and
+  // lastIndexOf('"') took a quote from a trailing comment.
+  const parsed = parseDotEnv('PASSWORD="c:\\\\new\\\\pass"\nD="v" # "comment"\nE="say \\"hi\\""\n');
+  assert.equal(parsed.PASSWORD, 'c:\\new\\pass');
+  assert.equal(parsed.D, 'v');
+  assert.equal(parsed.E, 'say "hi"');
 });
 
 test('upload stall timeout is configured and bounded', () => {

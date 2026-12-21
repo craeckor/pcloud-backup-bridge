@@ -16,8 +16,17 @@ export function createLogger({ level = 'info', format = 'text', stream = process
   const threshold = LEVELS[level] ?? LEVELS.info;
   const json = format === 'json';
 
+  // Escape every C0 control character (and DEL), not just newlines: an upstream
+  // error or backup name containing ESC can otherwise rewrite the operator's
+  // terminal or forge control sequences in a log viewer.
   // eslint-disable-next-line no-control-regex
-  const escapeText = (value) => String(value).replace(/\r?\n|\r/g, '\\n').replace(/\t/g, '\\t');
+  const escapeText = (value) =>
+    String(value).replace(/[\u0000-\u001f\u007f]/g, (ch) => {
+      if (ch === '\n') return '\\n';
+      if (ch === '\r') return '\\r';
+      if (ch === '\t') return '\\t';
+      return `\\x${ch.charCodeAt(0).toString(16).padStart(2, '0')}`;
+    });
 
   // Logging must never throw into its caller. A field can hold a circular
   // structure or a BigInt, both of which JSON.stringify rejects; a diagnostic

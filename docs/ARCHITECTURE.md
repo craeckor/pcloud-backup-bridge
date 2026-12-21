@@ -255,6 +255,8 @@ hence the dated-name pattern in the README.
 `src/util/health.js` holds a `HealthMonitor` that is **fed by real traffic**
 rather than polling. `PCloudClient.call` records success or failure on every
 invocation; `BackupStore` brackets transfers with `beginTransfer`/`endTransfer`.
+The public `/health` response omits configuration and internal error detail that
+an unauthenticated caller should not see; `/api/v1/info` carries the full view.
 
 `evaluate()` produces three states:
 

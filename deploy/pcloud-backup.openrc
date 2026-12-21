@@ -24,6 +24,11 @@ directory="${PCLOUD_BACKUP_HOME}"
 
 pidfile="/run/${RC_SVCNAME}.pid"
 command_background="yes"
+supervisor="supervise-daemon"
+respawn_max=0
+respawn_delay=5
+output_log="${PCLOUD_BACKUP_SPOOL}/pcloud-backup.log"
+error_log="${PCLOUD_BACKUP_SPOOL}/pcloud-backup.log"
 
 depend() {
     need net
@@ -31,20 +36,23 @@ depend() {
 }
 
 start_pre() {
-    checkpath --directory --owner "${PCLOUD_BACKUP_USER}:${PCLOUD_BACKUP_USER}" --mode 0750 /run
+    # Only the spool directory belongs to the service. /run is shared by every
+    # daemon and must stay root-owned.
     checkpath --directory --owner "${PCLOUD_BACKUP_USER}:${PCLOUD_BACKUP_USER}" --mode 0700 "${PCLOUD_BACKUP_SPOOL}"
     if [ ! -f "${PCLOUD_BACKUP_ENV}" ]; then
-        eerror "Missing environment file: ${PCLOUD_BACKUP_ENV}"
-        return 1
+        # Match systemd's EnvironmentFile=-...: a missing env file is not fatal
+        # (the CLI also reads ${directory}/.env).
+        ewarn "Environment file not found: ${PCLOUD_BACKUP_ENV}"
+    else
+        # `set -a` exports everything the file defines. Listing the variables by
+        # hand silently dropped any setting not in the list, so a perfectly
+        # valid PCLOUD_SCRYPT_N or BRIDGE_MAX_UPLOAD_BYTES in the env file was
+        # ignored with no warning.
+        set -a
+        # shellcheck disable=SC1090
+        . "${PCLOUD_BACKUP_ENV}"
+        set +a
     fi
-    # `set -a` exports everything the file defines. Listing the variables by
-    # hand silently dropped any setting not in the list, so a perfectly valid
-    # PCLOUD_SCRYPT_N or BRIDGE_MAX_UPLOAD_BYTES in the env file was ignored
-    # with no warning.
-    set -a
-    # shellcheck disable=SC1090
-    . "${PCLOUD_BACKUP_ENV}"
-    set +a
     # Re-assert the spool location: the env file must not move it back onto a
     # tmpfs, where a multi-gigabyte spool would be charged to RAM.
     export TMPDIR="${PCLOUD_BACKUP_SPOOL}"

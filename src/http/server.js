@@ -49,6 +49,21 @@ export function createBridgeServer({ store, config, logger, health }) {
       });
     });
 
+    // /health is a liveness probe: it must answer even when the concurrency
+    // cap is full, otherwise unauthenticated traffic can make the container
+    // appear unhealthy. It only reads in-memory counters and does not need a
+    // slot. Restrict it to GET/HEAD as well.
+    if (url.pathname === '/health' && (req.method === 'GET' || req.method === 'HEAD')) {
+      const match = router.match('GET', '/health');
+      const body = await match.route.handler({ req, res, url, params: {} });
+      // Map the reported status onto an HTTP code so Docker HEALTHCHECK and
+      // systemd watchdogs actually notice a broken bridge. A hardcoded 200
+      // would report healthy while the token is expired.
+      const code = body.status === 'ok' ? 200 : body.status === 'degraded' ? 200 : 503;
+      sendJson(res, code, body);
+      return;
+    }
+
     if (active >= maxConcurrent) {
       res.setHeader('Retry-After', '1');
       sendJson(res, 503, {
@@ -59,17 +74,6 @@ export function createBridgeServer({ store, config, logger, health }) {
 
     active += 1;
     try {
-      if (url.pathname === '/health') {
-        const match = router.match('GET', '/health');
-        const body = await match.route.handler({ req, res, url, params: {} });
-        // Map the reported status onto an HTTP code so Docker HEALTHCHECK and
-        // systemd watchdogs actually notice a broken bridge. A hardcoded 200
-        // would report healthy while the token is expired.
-        const code = body.status === 'ok' ? 200 : body.status === 'degraded' ? 200 : 503;
-        sendJson(res, code, body);
-        return;
-      }
-
       authenticate(req);
 
       const match = router.match(req.method, url.pathname);

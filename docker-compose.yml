@@ -4,6 +4,9 @@ services:
     image: pcloud-backup-bridge:latest
     container_name: pcloud-backup
     restart: unless-stopped
+    # Give the bridge time to drain in-flight transfers on stop (it waits up
+    # to 120 s); the Docker default is 10 s, which SIGKILLs mid-upload.
+    stop_grace_period: 130s
     env_file:
       - .env
     environment:

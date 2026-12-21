@@ -5,9 +5,46 @@ import { randomBytes } from 'node:crypto';
  * In-memory pCloud API double used by the test suite.
  * Implements the subset of methods the bridge relies on.
  */
+// Ports the WHATWG Fetch spec forbids (undici refuses to connect with "bad
+// port"). Windows' default dynamic range starts at 1024 and can hand one out
+// for listen(0), which made a test flake with "fetch failed ... bad port".
+const FETCH_BLOCKED_PORTS = new Set([
+  1, 7, 9, 11, 13, 15, 17, 19, 20, 21, 22, 23, 25, 37, 42, 43, 53, 69, 77, 79,
+  87, 95, 101, 102, 103, 104, 109, 110, 111, 113, 115, 117, 119, 123, 135, 137,
+  139, 143, 161, 179, 389, 427, 465, 512, 513, 514, 515, 526, 530, 531, 532,
+  540, 548, 554, 556, 563, 587, 601, 636, 989, 990, 993, 995, 1719, 1720, 1723,
+  2049, 3659, 4045, 4190, 5060, 5061, 6000, 6566, 6667, 6665, 6666, 6668, 6669,
+  6679, 6697, 10080,
+]);
+
+/** Binds a server on loopback, retrying if the OS chose a Fetch-blocked port. */
+export async function listenOnFetchablePort(server, host = '127.0.0.1') {
+  for (let attempt = 0; attempt < 20; attempt += 1) {
+    await new Promise((resolve, reject) => {
+      const onError = (err) => {
+        server.off('listening', onListening);
+        reject(err);
+      };
+      const onListening = () => {
+        server.off('error', onError);
+        resolve();
+      };
+      server.once('error', onError);
+      server.once('listening', onListening);
+      server.listen(0, host);
+    });
+    const { port } = server.address();
+    if (!FETCH_BLOCKED_PORTS.has(port)) return server;
+    await new Promise((resolve) => server.close(resolve));
+  }
+  throw new Error('could not bind a port that fetch will connect to');
+}
+
 export class MockPCloud {
-  constructor({ auth = 'test-token', quota = 10 * 1024 ** 4 } = {}) {
+  constructor({ auth = 'test-token', username = 'user', password = 'pass', quota = 10 * 1024 ** 4 } = {}) {
     this.auth = auth;
+    this.username = username;
+    this.password = password;
     this.quota = quota;
     this.files = new Map(); // fileid -> { fileid, name, folderid, data, created, modified, hash }
     this.folders = new Map([[0, { folderid: 0, name: '/', parent: null }]]);
@@ -31,7 +68,7 @@ export class MockPCloud {
   }
 
   async listen() {
-    await new Promise((resolve) => this.server.listen(0, '127.0.0.1', resolve));
+    await listenOnFetchablePort(this.server);
     const { port } = this.server.address();
     this.port = port;
     this.host = `127.0.0.1:${port}`;
@@ -87,6 +124,7 @@ export class MockPCloud {
     const meta = {
       id: `d${folder.folderid}`,
       folderid: folder.folderid,
+      parentfolderid: folder.parent ?? 0,
       name: folder.folderid === 0 ? '/' : folder.name,
       isfolder: true,
       ismine: true,
@@ -138,7 +176,19 @@ export class MockPCloud {
     }
 
     const auth = url.searchParams.get('auth') ?? url.searchParams.get('access_token');
-    if (method !== 'userinfo' || auth) {
+    // Login must not carry an old token: getauth is an unauthenticated call.
+    if (method === 'userinfo' && url.searchParams.get('getauth') && auth) {
+      return this._json(res, 200, { result: 2000, error: 'Log in failed.' });
+    }
+    if (method === 'userinfo' && !auth && url.searchParams.get('getauth')) {
+      // Login: pCloud requires the global username/password parameters on the
+      // getauth call; without them it answers 1000 ("Log in required").
+      const u = url.searchParams.get('username');
+      const p = url.searchParams.get('password');
+      if (u !== this.username || p !== this.password) {
+        return this._json(res, 200, { result: 1000, error: 'Log in required.' });
+      }
+    } else if (method !== 'userinfo' || auth) {
       if (auth !== this.auth) return this._json(res, 200, { result: 1000, error: 'Log in required.' });
     }
 

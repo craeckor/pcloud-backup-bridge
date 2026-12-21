@@ -1,5 +1,27 @@
 import { createHash } from 'node:crypto';
 import { AppError, fromPCloud, upstreamError } from '../util/errors.js';
+import { redact } from '../util/health.js';
+
+/** Strips a query string and, when a credential was sent, the login fields. */
+function redactMessage(err, redactParams = false) {
+  let text = String(err?.message ?? err).replace(/\?.*/s, '');
+  if (redactParams) text = text.replace(/\b(username|password)=[^&\s]*/gi, '$1=<redacted>');
+  return text;
+}
+
+/** Redacts credential-bearing text from upstream error details before they
+ * reach HTTP responses, logs, or /health. */
+function redactDetails(details) {
+  if (details === undefined) return undefined;
+  if (typeof details === 'string') return redact(details);
+  if (Array.isArray(details)) return details.map(redactDetails);
+  if (details && typeof details === 'object') {
+    const out = {};
+    for (const [key, value] of Object.entries(details)) out[key] = redactDetails(value);
+    return out;
+  }
+  return details;
+}
 
 const DEFAULT_TIMEOUT_MS = 120_000;
 const UPLOAD_TIMEOUT_MS = 0; // uploads may legitimately take a long time
@@ -83,7 +105,14 @@ export class PCloudClient {
     }
     if (!this._authPromise) {
       this._authPromise = (async () => {
-        const payload = await this.call('userinfo', { getauth: 1, logout: 1 }, { auth: false });
+        // pCloud login parameters are global: username/password must travel
+        // with the getauth request itself, otherwise pCloud returns 1000
+        // ("Log in required"). They are sent only on this login call.
+        const payload = await this.call(
+          'userinfo',
+          { getauth: 1, logout: 1, username: this.username, password: this.password },
+          { auth: false, redactParams: true },
+        );
         if (!payload.auth) throw upstreamError('pCloud did not return an auth token');
         this._authToken = payload.auth;
         // getauth returns a legacy token, which travels in the `auth` parameter.
@@ -112,7 +141,11 @@ export class PCloudClient {
    * Calls a pCloud method and returns the parsed payload.
    * Retries transient failures (network errors, 5xx, 4xxx rate limits).
    */
-  async call(method, params = {}, { auth = true, retries = this.retries, timeoutMs = DEFAULT_TIMEOUT_MS } = {}) {
+  async call(
+    method,
+    params = {},
+    { auth = true, retries = this.retries, timeoutMs = DEFAULT_TIMEOUT_MS, redactParams = false } = {},
+  ) {
     const search = await this._params(method, params, { auth });
     const url = `${this.baseUrl}/${method}?${search.toString()}`;
 
@@ -142,7 +175,7 @@ export class PCloudClient {
         } catch {
           throw upstreamError(`pCloud returned non-JSON response for ${method}`, {
             status: res.status,
-            body: text.slice(0, 500),
+            body: redactDetails(text.slice(0, 500)),
           });
         }
         if (payload.result === 0) {
@@ -175,7 +208,7 @@ export class PCloudClient {
         // That message reaches logs, the HTTP error body and /health, so the
         // query string must never survive into an error. Redact defensively:
         // drop anything from the first '?' onwards.
-        const safeMessage = String(err?.message ?? err).replace(/\?.*/s, '');
+        const safeMessage = redactMessage(err, redactParams);
         const wrapped =
           err instanceof AppError
             ? err
@@ -235,6 +268,8 @@ export class PCloudClient {
   }
 
   async checksumFile(fileid) {
+    // pCloud returns sha1 from both regions, md5 only from US, and sha256 only
+    // from Europe. Callers must not assume sha256 is present on a US account.
     return this.call('checksumfile', { fileid });
   }
 
@@ -268,6 +303,7 @@ export class PCloudClient {
     renameIfExists = false,
     progressHash,
     timeoutMs = UPLOAD_TIMEOUT_MS,
+    signal,
   }) {
     const boundary = `----pcb${createHash('sha256')
       .update(`${Date.now()}${Math.random()}`)
@@ -322,10 +358,19 @@ export class PCloudClient {
       headers,
       body: ReadableStreamFrom(multipart()),
       duplex: 'half',
-      signal: timeoutMs ? AbortSignal.timeout(timeoutMs) : undefined,
+      // A caller-provided signal aborts the upload when the requesting client
+      // disconnects, so an abandoned upload cannot hold a concurrency slot and
+      // plaintext spool forever. timeoutMs remains an optional hard deadline.
+      signal: signal ?? (timeoutMs ? AbortSignal.timeout(timeoutMs) : undefined),
     };
 
-    const res = await this.fetch(url, init);
+    let res;
+    try {
+      res = await this.fetch(url, init);
+    } catch (err) {
+      const safe = redactMessage(err);
+      throw upstreamError(`pCloud upload failed: ${safe}`, { method: 'uploadfile' });
+    }
     const text = await res.text();
     let payload;
     try {
@@ -333,7 +378,7 @@ export class PCloudClient {
     } catch {
       throw upstreamError('pCloud returned non-JSON response for uploadfile', {
         status: res.status,
-        body: text.slice(0, 500),
+        body: redactDetails(text.slice(0, 500)),
       });
     }
     if (payload.result !== 0) throw fromPCloud(payload, 'uploadfile');
@@ -354,6 +399,16 @@ export class PCloudClient {
     const host = link?.hosts?.[0];
     if (!host || typeof host !== 'string' || /[@/\\?#\s]/.test(host)) {
       throw upstreamError('pCloud returned a malformed download host', { fileid });
+    }
+    // Syntax validation is not trust: a compromised/MITM'd getfilelink response
+    // could otherwise point the download at an internal address (SSRF). Real
+    // pCloud download hosts are pcloud.com/pcloudcdn.com (and the local mock is
+    // on loopback when the API host itself is loopback).
+    const hostname = host.replace(/:\d+$/, '').toLowerCase();
+    const mockLoopback = /^(127\.|localhost$|\[?::1\]?)/.test(this.apiHost) && /^\d+\.\d+\.\d+\.\d+$|^localhost$/.test(hostname);
+    const isPCloud = hostname === 'pcloud.com' || hostname.endsWith('.pcloud.com') || hostname.endsWith('.pcloudcdn.com');
+    if (!isPCloud && !mockLoopback) {
+      throw upstreamError('pCloud returned a download host outside pcloud.com', { fileid });
     }
     const path = link?.path;
     // Must be an absolute path. Leading "//" is protocol-relative and would be

@@ -19,8 +19,10 @@ file.
 
 ```bash
 npm test             # full suite, no network required
-npm run test:scripts # operator shell scripts end to end (needs bash + curl)
 npm run check        # syntax check only
+# Operator shell scripts end to end (needs bash + curl; local checkout only —
+# scripts/ and test/scripts/acceptance.sh are gitignored):
+bash test/scripts/acceptance.sh
 ```
 
 - **Zero runtime dependencies.** Only `node:` builtins. Adding one is a design
