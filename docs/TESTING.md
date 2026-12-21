@@ -9,6 +9,44 @@ node --test test/store.test.js        # one file
 node --test test/cli.test.js --test-name-pattern="prune"
 ```
 
+## Do not call `node --test <dir>` directly
+
+`npm test` runs `tools/run-tests.mjs`, which resolves the test files and passes
+them as explicit paths. Use that, or name the file yourself as in the two
+examples above.
+
+**`node --test test` is not portable.** Node 21 changed a `--test` positional
+argument from "a directory to search" into a glob pattern. On 21+ the positional
+`test` matches the *directory* `test`, which Node then tries to execute as a
+script:
+
+```
+Error: Cannot find module '/app/test'
+    code: 'MODULE_NOT_FOUND'
+```
+
+Node 18 and 20 treat it as a directory and 26 restored that behaviour, so the
+breakage appears on exactly 22 and 24 — easy to miss locally and guaranteed to
+fail in a version matrix. Explicit file paths are unambiguous on every version
+and on Windows.
+
+## Close the server before awaiting `close()`
+
+When a test tears down an HTTP server it has to drop idle keep-alive sockets
+first:
+
+```js
+app.server.closeAllConnections?.();
+await new Promise((resolve) => app.server.close(resolve));
+```
+
+Node 19 made `server.close()` close idle keep-alive connections itself. **Node 18
+does not** — it waits for them to time out, and the bridge sets
+`keepAliveTimeout = 65_000`. One `fetch()` left that socket open and the test
+blocked for the full 65 seconds, which is why the suite took minutes on 18.17
+while taking 8 s everywhere else. `test/mock-pcloud.js` already did this;
+`test/http.test.js` did not.
+
 ---
 
 ## The one rule

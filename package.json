@@ -15,6 +15,7 @@
     "src/",
     "deploy/",
     "docs/",
+    "tools/",
     "README.md",
     "LICENSE",
     "AGENTS.md"

@@ -75,6 +75,12 @@ async function setup({
     base,
     api,
     async close() {
+      // Node 19 made `server.close()` drop idle keep-alive connections. Node 18
+      // does not: it waits for them to time out, and `keepAliveTimeout` is 65 s,
+      // so a single test took a full minute on 18 while taking 2 ms on 20+. The
+      // client's keep-alive socket must be closed explicitly there, or the whole
+      // suite crawls on the oldest supported Node.
+      app.server.closeAllConnections?.();
       await new Promise((resolve) => app.server.close(resolve));
       await mock.close();
     },
@@ -91,6 +97,21 @@ test('health endpoint is public', async () => {
   } finally {
     await ctx.close();
   }
+});
+
+test('a test server tears down promptly even with a keep-alive socket open', async () => {
+  // Node 18's `server.close()` waits for idle keep-alive connections to time out
+  // and `keepAliveTimeout` is 65 s, so forgetting closeAllConnections() made every
+  // test that had issued a request block for a full minute on Node 18 while the
+  // same suite took 8 s on 20+. The suite is meant to be fast on the oldest
+  // supported Node too, so guard the teardown rather than the symptom.
+  const ctx = await setup();
+  // Leave the keep-alive socket open on purpose: this fetch is not disposed.
+  await ctx.api('/health', { auth: false });
+  const started = Date.now();
+  await ctx.close();
+  const elapsed = Date.now() - started;
+  assert.ok(elapsed < 5000, `teardown waited ${elapsed}ms for an idle keep-alive socket`);
 });
 
 test('API requires a bearer token', async () => {

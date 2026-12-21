@@ -276,6 +276,18 @@ Tests are named as sentences. `test/backpressure.test.js`, `test/health.test.js`
 and `test/oauth.test.js` each open with a comment block explaining the bug they
 pin down. Read those before "simplifying" the code they cover.
 
+**Run the tests with `npm test`, never `node --test test`**
+`npm test` runs `tools/run-tests.mjs`, which passes explicit file paths. The
+positional form is not portable: Node 21+ treats it as a glob, matches the
+directory itself, and tries to execute it (`Cannot find module .../test` on 22
+and 24; 18, 20 and 26 happen to work). See [docs/TESTING.md](docs/TESTING.md).
+
+**Tearing down a test HTTP server needs `closeAllConnections()` first**
+Node 18's `server.close()` waits for idle keep-alive sockets to time out, and
+`keepAliveTimeout` is 65 s, so a forgotten socket makes one test take a minute
+and the suite crawl on 18 while it flies on 20+. See
+[docs/TESTING.md#close-the-server-before-awaiting-close](docs/TESTING.md#close-the-server-before-awaiting-close).
+
 ---
 
 ## pCloud quirks that bite
