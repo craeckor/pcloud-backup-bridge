@@ -37,6 +37,8 @@ Usage:
                                           OAuth code flow with a local redirect listener
   pcloud-backup login-manual [--redirect-uri URI] [--code URL-OR-CODE]
                                           OAuth code flow without a listener (paste the URL)
+  pcloud-backup login-password [--code CODE] [--trust-device]
+                                          Log in with PCLOUD_USERNAME/PASSWORD (+ 2FA)
   pcloud-backup token                     Show token status and expiry
   pcloud-backup check                     Validate configuration and connectivity
 
@@ -60,6 +62,7 @@ const BOOLEAN_FLAGS = new Set([
   'prune',
   'dry-run',
   'include-unreadable',
+  'trust-device',
 ]);
 
 function parseArgs(argv) {
@@ -140,7 +143,8 @@ async function main() {
   }
 
   // `login` exists to obtain a credential, so it must not require one.
-  const needsNoCredentials = command === 'login' || command === 'login-manual';
+  const needsNoCredentials =
+    command === 'login' || command === 'login-manual' || command === 'login-password';
   const config = loadConfig(process.env, { requireCredentials: !needsNoCredentials });
   const logger = createLogger({ ...config.log, level: flags.verbose ? 'debug' : config.log.level });
 
@@ -272,7 +276,7 @@ async function main() {
         account: user.email,
         userId: user.userid,
         apiHost: config.apiHost,
-        tokenType: 'oauth2-bearer',
+        tokenType: config.auth ? 'oauth2-bearer' : 'session',
         refreshTokensSupported: false,
         defaultLifetimeDays: 365,
         defaultInactiveExpiryDays: 31,
@@ -287,7 +291,7 @@ async function main() {
         [
           `Account:            ${user.email} (id ${user.userid})`,
           `API host:           ${config.apiHost}`,
-          `Token type:         OAuth 2.0 bearer`,
+          `Token type:         ${config.auth ? 'OAuth 2.0 bearer' : 'session (username/password login)'}`,
           `Refresh tokens:     not supported by pCloud`,
           `Default lifetime:   365 days (authexpire)`,
           `Inactive expiry:    31 days (authinactiveexpire, reset on each use)`,
@@ -302,7 +306,8 @@ async function main() {
               ])}`
             : `Active tokens:      not readable (${note})`,
           '',
-          'To renew: run `pcloud-backup login`, then update PCLOUD_AUTH and restart.',
+          'To renew: run `pcloud-backup login` (OAuth) or `pcloud-backup login-password` ' +
+            '(username/password, with 2FA), then update PCLOUD_AUTH and restart.',
         ].join('\n') + '\n',
       );
       return 0;
@@ -380,6 +385,36 @@ async function main() {
           `PCLOUD_AUTH=${result.accessToken}`,
           `PCLOUD_API_HOST=${result.hostname}`,
           `PCLOUD_LOCATION=${result.locationId === 2 ? 'eu' : 'us'}`,
+        ].join('\n'),
+      );
+      return 0;
+    }
+
+    case 'login-password': {
+      if (!config.username || !config.password) {
+        throw new AppError(
+          'PCLOUD_USERNAME and PCLOUD_PASSWORD are required for `login-password`.',
+          { status: 400, code: 'bad_request' },
+        );
+      }
+      const result = await client.loginPassword({
+        code: flags.code,
+        trustDevice: Boolean(flags['trust-device']),
+      });
+      const payload = {
+        auth: result.auth,
+        apiHost: config.apiHost,
+        location: config.location,
+      };
+      out(
+        flags,
+        payload,
+        [
+          'Authorization complete. Add these to your environment:',
+          '',
+          `PCLOUD_AUTH=${result.auth}`,
+          `PCLOUD_API_HOST=${config.apiHost}`,
+          `PCLOUD_LOCATION=${config.location}`,
         ].join('\n'),
       );
       return 0;

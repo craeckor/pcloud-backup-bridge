@@ -885,7 +885,7 @@ test('OAuth tokens are sent as access_token, not auth', async () => {
   }
 });
 
-test('legacy getauth tokens are sent as auth', async () => {
+test('legacy auth tokens from /login are sent as auth', async () => {
   const mock = await new MockPCloud({ auth: 'legacy-token' }).listen();
   try {
     const client = new PCloudClient({
@@ -894,17 +894,106 @@ test('legacy getauth tokens are sent as auth', async () => {
       password: 'pass',
       logger: silentLogger,
     });
-    // The mock returns its configured token from userinfo?getauth=1.
     mock.calls.length = 0;
     await client.userinfo();
-    const login = mock.calls.find((c) => c.method === 'userinfo' && c.query.getauth);
-    // pCloud login parameters are global and must be sent on the getauth call;
-    // omitting them made username/password login fail with result 1000.
+    // The password must travel in the POST body, never the query string, and
+    // the login endpoint is /login (not userinfo?getauth=1, which 1022s on a
+    // 2FA account).
+    const login = mock.calls.find((c) => c.method === 'login');
     assert.equal(login.query.username, 'user');
     assert.equal(login.query.password, 'pass');
+    assert.equal(login.fromBody.password, 'pass');
+    assert.equal(login.query.password, 'pass');
+    assert.equal(Object.keys(login).includes('query') && login.query.getauth, '1');
     const call = mock.calls.findLast((c) => c.method === 'userinfo');
     assert.equal(call.query.auth, 'legacy-token');
     assert.equal(call.query.access_token, undefined);
+  } finally {
+    await mock.close();
+  }
+});
+
+test('a 2FA account logs in through /login -> /tfa_login with a TOTP code', async () => {
+  const secret = 'JBSWY3DPEHPK3PXP';
+  const mock = await new MockPCloud({ auth: 'tfa-token', tfaSecret: secret }).listen();
+  try {
+    const client = new PCloudClient({
+      apiHost: `http://${mock.host}`,
+      username: 'user',
+      password: 'pass',
+      tfaSecret: secret,
+      logger: silentLogger,
+    });
+    await client.userinfo();
+    const tfa = mock.calls.find((c) => c.method === 'tfa_login');
+    assert.ok(tfa, 'the client must complete the 2FA challenge');
+    assert.match(String(tfa.fromBody.code), /^\d{6}$/);
+    assert.equal(tfa.fromBody.trustdevice, '0');
+    const call = mock.calls.findLast((c) => c.method === 'userinfo');
+    assert.equal(call.query.auth, 'tfa-token');
+  } finally {
+    await mock.close();
+  }
+});
+
+test('a 2FA account without a secret fails with a clear error, not a hang', async () => {
+  const mock = await new MockPCloud({ auth: 'tfa-token', tfaCode: '123456' }).listen();
+  try {
+    const client = new PCloudClient({
+      apiHost: `http://${mock.host}`,
+      username: 'user',
+      password: 'pass',
+      logger: silentLogger,
+    });
+    await assert.rejects(
+      () => client.userinfo(),
+      (err) => {
+        assert.equal(err.code, 'pcloud_tfa_required');
+        assert.match(err.message, /PCLOUD_TFA_SECRET/);
+        return true;
+      },
+    );
+  } finally {
+    await mock.close();
+  }
+});
+
+test('a 2FA account accepts an explicit --code', async () => {
+  const mock = await new MockPCloud({ auth: 'tfa-token', tfaCode: '123456' }).listen();
+  try {
+    const client = new PCloudClient({
+      apiHost: `http://${mock.host}`,
+      username: 'user',
+      password: 'pass',
+      logger: silentLogger,
+    });
+    const result = await client.loginPassword({ code: '123456', trustDevice: true });
+    assert.equal(result.auth, 'tfa-token');
+    const tfa = mock.calls.find((c) => c.method === 'tfa_login');
+    assert.equal(tfa.fromBody.code, '123456');
+    assert.equal(tfa.fromBody.trustdevice, '1');
+  } finally {
+    await mock.close();
+  }
+});
+
+test('a wrong 2FA code is reported as an invalid code', async () => {
+  const mock = await new MockPCloud({ auth: 'tfa-token', tfaCode: '123456' }).listen();
+  try {
+    const client = new PCloudClient({
+      apiHost: `http://${mock.host}`,
+      username: 'user',
+      password: 'pass',
+      logger: silentLogger,
+    });
+    await assert.rejects(
+      () => client.loginPassword({ code: '000000' }),
+      (err) => {
+        assert.equal(err.code, 'pcloud_tfa_invalid');
+        assert.equal(err.details.result, 2012);
+        return true;
+      },
+    );
   } finally {
     await mock.close();
   }

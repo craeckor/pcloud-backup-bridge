@@ -28,8 +28,8 @@ async function waitForMock(mock, attempts = 40) {
  * Starts the mock pCloud server and returns a helper that runs the CLI
  * against it with a clean environment.
  */
-export async function startCliHarness({ encryption = true, env: extraEnv = {} } = {}) {
-  const mock = await new MockPCloud().listen();
+export async function startCliHarness({ encryption = true, env: extraEnv = {}, mockOptions = {} } = {}) {
+  const mock = await new MockPCloud(mockOptions).listen();
   const dir = await mkdtemp(join(tmpdir(), 'pcb-cli-'));
 
   // The listener is bound by now, but under load a just-spawned child can still
@@ -52,11 +52,11 @@ export async function startCliHarness({ encryption = true, env: extraEnv = {} } 
     ...extraEnv,
   };
 
-  const run = (args, { input } = {}) =>
+  const run = (args, { input, env: overrideEnv } = {}) =>
     new Promise((resolve, reject) => {
       const child = spawn(process.execPath, ['bin/pcloud-backup.js', ...args], {
         cwd: new URL('..', import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, '$1'),
-        env,
+        env: overrideEnv ? { ...env, ...overrideEnv } : env,
         stdio: ['pipe', 'pipe', 'pipe'],
       });
       let stdout = '';

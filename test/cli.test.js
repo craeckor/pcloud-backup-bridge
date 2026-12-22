@@ -316,8 +316,12 @@ test('CLI: missing credentials produce a clear error', async () => {
   const h = await startCliHarness();
   try {
     const { spawn } = await import('node:child_process');
-    const child = spawn(process.execPath, ['bin/pcloud-backup.js', 'info'], {
-      cwd: new URL('..', import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, '$1'),
+    const { tmpdir } = await import('node:os');
+    // Run outside the repo so a developer's own .env (which may hold real
+    // credentials) cannot turn this into a live login attempt.
+    const script = new URL('../bin/pcloud-backup.js', import.meta.url);
+    const child = spawn(process.execPath, [script.pathname.replace(/^\/([A-Za-z]:)/, '$1'), 'info'], {
+      cwd: tmpdir(),
       env: { PATH: process.env.PATH, SystemRoot: process.env.SystemRoot },
     });
     let stderr = '';
@@ -327,6 +331,29 @@ test('CLI: missing credentials produce a clear error', async () => {
     const code = await new Promise((resolve) => child.on('close', resolve));
     assert.equal(code, 1);
     assert.match(stderr, /No pCloud credentials configured/);
+  } finally {
+    await h.close();
+  }
+});
+
+test('CLI: login-password prints the token for a 2FA account', async () => {
+  const secret = 'JBSWY3DPEHPK3PXP';
+  const h = await startCliHarness({
+    mockOptions: { tfaSecret: secret },
+    env: {
+      PCLOUD_AUTH: '',
+      PCLOUD_USERNAME: 'user',
+      PCLOUD_PASSWORD: 'pass',
+      PCLOUD_TFA_SECRET: secret,
+    },
+  });
+  try {
+    const res = await h.run(['login-password', '--json']);
+    assert.equal(res.code, 0, res.stderr);
+    const payload = JSON.parse(res.stdout);
+    assert.equal(payload.auth, 'test-token');
+    assert.ok(h.mock.calls.some((c) => c.method === 'login'));
+    assert.ok(h.mock.calls.some((c) => c.method === 'tfa_login'));
   } finally {
     await h.close();
   }

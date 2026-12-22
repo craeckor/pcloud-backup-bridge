@@ -1,6 +1,7 @@
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { AppError } from './util/errors.js';
+import { totpFromConfig } from './pcloud/totp.js';
 
 const LOCATION_HOSTS = {
   us: 'api.pcloud.com',
@@ -85,7 +86,7 @@ export function loadDotEnv({ path, required = false } = {}) {
 
   const merged = new Map();
   let loaded = false;
-  let loadedPath = ordered[0];
+  let loadedPath = explicitFile || ordered[0];
   for (const file of ordered) {
     const isExplicit = file === explicitFile;
     const result = readEnvFile(file, { required: isExplicit && required });
@@ -219,6 +220,8 @@ export function loadConfig(env = process.env, { requireCredentials = true } = {}
   const auth = env.PCLOUD_AUTH || env.PCLOUD_ACCESS_TOKEN || '';
   const username = env.PCLOUD_USERNAME || '';
   const password = env.PCLOUD_PASSWORD || '';
+  // Base32 TOTP secret (or the whole otpauth:// URI) for accounts with 2FA.
+  const tfaSecret = String(env.PCLOUD_TFA_SECRET || '').trim();
 
   const encryptionKey = env.PCLOUD_ENCRYPTION_KEY || '';
   const passphrase = env.PCLOUD_ENCRYPTION_PASSPHRASE || '';
@@ -233,6 +236,7 @@ export function loadConfig(env = process.env, { requireCredentials = true } = {}
     auth,
     username,
     password,
+    tfaSecret,
     appKey: env.PCLOUD_APP_KEY || '',
     appSecret: env.PCLOUD_APP_SECRET || '',
     backupFolder: normaliseFolder(env.PCLOUD_BACKUP_FOLDER),
@@ -297,6 +301,18 @@ function validate(config, { requireCredentials = true } = {}) {
 
   if (config.username && !config.password) fail('PCLOUD_USERNAME is set but PCLOUD_PASSWORD is missing.');
   if (config.password && !config.username) fail('PCLOUD_PASSWORD is set but PCLOUD_USERNAME is missing.');
+  if (config.tfaSecret) {
+    // Validate now: a typo in the secret should fail at startup with a config
+    // error, not as a "code rejected" 502 in the middle of the first upload.
+    try {
+      totpFromConfig(config.tfaSecret);
+    } catch {
+      // The offending value is not echoed — it is a credential.
+      fail(
+        'PCLOUD_TFA_SECRET is not a valid base32 TOTP secret or otpauth:// URI.',
+      );
+    }
+  }
   if (requireCredentials && !config.auth && !(config.username && config.password)) {
     fail(
       'No pCloud credentials configured. Set PCLOUD_AUTH (recommended) or PCLOUD_USERNAME and PCLOUD_PASSWORD.\n' +

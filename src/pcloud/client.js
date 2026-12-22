@@ -1,6 +1,10 @@
 import { createHash } from 'node:crypto';
+import { hostname } from 'node:os';
 import { AppError, fromPCloud, upstreamError } from '../util/errors.js';
 import { redact } from '../util/health.js';
+import { totpFromConfig } from './totp.js';
+
+const DEVICE_NAME = 'pcloud-backup-bridge';
 
 /** Strips a query string and, when a credential was sent, the login fields. */
 function redactMessage(err, redactParams = false) {
@@ -39,14 +43,17 @@ export class PCloudClient {
    * @param {string} [options.auth] bearer token
    * @param {string} [options.username]
    * @param {string} [options.password]
-   * @param {object} [options.logger]
+   * @param {string} [options.tfaSecret] base32 TOTP secret (or otpauth:// URI)
+   *   used to compute the 6 digit code for an account with 2FA enabled
    * @param {typeof fetch} [options.fetchImpl]
+   * @param {object} [options.logger]
    */
   constructor({
     apiHost,
     auth,
     username,
     password,
+    tfaSecret = '',
     logger,
     fetchImpl = globalThis.fetch,
     retryBaseDelayMs = 500,
@@ -65,6 +72,7 @@ export class PCloudClient {
     this.auth = auth || '';
     this.username = username || '';
     this.password = password || '';
+    this.tfaSecret = tfaSecret || '';
     this.logger = logger;
     this.fetch = fetchImpl;
     this.retryBaseDelayMs = retryBaseDelayMs;
@@ -97,7 +105,182 @@ export class PCloudClient {
     return `${this.scheme}://${this.apiHost}`;
   }
 
-  /** Returns a bearer token, logging in with username/password when needed. */
+  /**
+   * POSTs a form-encoded body to a login endpoint.
+   *
+   * Unlike `call()`, the password and the 2FA token travel in the request body
+   * (`application/x-www-form-urlencoded`), not the query string: pCloud accepts
+   * both, and a credential in a URL is recorded by every access log, proxy and
+   * error page between here and the server.
+   *
+   * Returns the raw payload — login answers non-zero for expected outcomes
+   * (2297 = two-factor required), so the caller decides what is an error.
+   */
+  async _postLogin(method, params) {
+    const body = new URLSearchParams();
+    for (const [key, value] of Object.entries(params)) {
+      if (value !== undefined && value !== null) body.set(key, String(value));
+    }
+    let res;
+    try {
+      res = await this.fetch(`${this.baseUrl}/${method}`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/x-www-form-urlencoded',
+          Accept: 'application/json',
+        },
+        body: body.toString(),
+        signal: AbortSignal.timeout(DEFAULT_TIMEOUT_MS),
+      });
+    } catch (err) {
+      throw upstreamError(`pCloud ${method} request failed: ${redactMessage(err, true)}`, { method });
+    }
+    const text = await res.text();
+    let payload;
+    try {
+      payload = JSON.parse(text);
+    } catch {
+      throw upstreamError(`pCloud returned non-JSON response for ${method}`, {
+        status: res.status,
+        body: redactDetails(text.slice(0, 500)),
+      });
+    }
+    return payload;
+  }
+
+  /** Computes the 2FA code from PCLOUD_TFA_SECRET, or '' when unset. */
+  _totpCode() {
+    if (!this.tfaSecret) return '';
+    return totpFromConfig(this.tfaSecret);
+  }
+
+  _deviceParams() {
+    let host = 'host';
+    try {
+      host = hostname();
+    } catch {
+      // hostname() only fails on exotic platforms; a stable fallback keeps
+      // pCloud's "device" list readable either way.
+    }
+    return {
+      device: DEVICE_NAME,
+      deviceid: `${DEVICE_NAME}-${host.replace(/[^A-Za-z0-9._-]/g, '_')}`,
+      os: 4,
+    };
+  }
+
+  /**
+   * Logs in with username/password, completing pCloud's two-factor challenge
+   * when the account has one.
+   *
+   * pCloud has no `/login` token in the old `userinfo?getauth=1` sense: a
+   * 2FA-enabled account answers that call with result 1022 ("Please provide
+   * 'code'"), and a code sent there is not accepted. The working exchange is
+   * `POST /login` -> result 2297 with a short-lived `token` -> `POST
+   * /tfa_login` with `token` and the 6-digit TOTP `code` -> `auth`. The
+   * 2FA-free case gets `auth` straight back from `/login` and never reaches
+   * `/tfa_login`.
+   *
+   * The code is computed from `PCLOUD_TFA_SECRET` (base32 or otpauth:// URI).
+   * Without it, a 2FA account fails with a clear message rather than hanging.
+   *
+   * @param {object} [options]
+   * @param {string} [options.code] explicit 2FA code (overrides the secret)
+   * @param {boolean} [options.trustDevice] ask pCloud to remember this device
+   * @returns {Promise<{auth:string, payload:object}>}
+   */
+  async loginPassword({ code, trustDevice = false } = {}) {
+    if (!this.username || !this.password) {
+      throw new AppError('No pCloud username/password configured', {
+        status: 500,
+        code: 'invalid_config',
+      });
+    }
+    const common = {
+      getauth: 1,
+      logout: 1,
+      ...this._deviceParams(),
+      authexpire: 31536000,
+      authinactiveexpire: 2678400,
+    };
+
+    const first = await this._postLogin('login', {
+      ...common,
+      username: this.username,
+      password: this.password,
+    });
+
+    if (first.result === 0 && first.auth) {
+      return { auth: first.auth, payload: first };
+    }
+
+    // 2297 is the documented challenge; 1022 is the same refusal from the
+    // legacy getauth path ("Please provide 'code'"). Treat both as 2FA.
+    const needsCode =
+      first.result === 2297 ||
+      first.result === 1022 ||
+      (typeof first.error === 'string' && /\bcode\b/i.test(first.error) && Boolean(first.token));
+    if (!needsCode) {
+      this.health?.recordFailure(fromPCloud(first, 'login'), 'login');
+      throw fromPCloud(first, 'login');
+    }
+
+    const resolvedCode = String(code ?? this._totpCode() ?? '').trim();
+    if (!resolvedCode) {
+      const err = new AppError(
+        'pCloud account requires two-factor authentication. ' +
+          'Set PCLOUD_TFA_SECRET to the account\'s TOTP secret (base32 or the otpauth:// URI) ' +
+          'or pass --code <6-digit code>.',
+        {
+          status: 502,
+          code: 'pcloud_tfa_required',
+          details: { method: 'login', result: first.result, tfaType: first.tfatype, upstream: true },
+        },
+      );
+      this.health?.recordFailure(err, 'login');
+      throw err;
+    }
+
+    // tfa_login wants the challenge token; a flow that refused without one
+    // (result 1022) is retried with the credentials plus the code.
+    const second = first.token
+      ? await this._postLogin('tfa_login', {
+          ...common,
+          token: first.token,
+          code: resolvedCode,
+          trustdevice: trustDevice ? 1 : 0,
+        })
+      : await this._postLogin('login', {
+          ...common,
+          username: this.username,
+          password: this.password,
+          code: resolvedCode,
+          trustdevice: trustDevice ? 1 : 0,
+        });
+
+    if (second.result === 0 && second.auth) {
+      return { auth: second.auth, payload: second };
+    }
+
+    let err;
+    if (second.result === 2000 || second.result === 2094 || second.result === 1000) {
+      err = fromPCloud(second, 'tfa_login');
+    } else {
+      err = new AppError(
+        `pCloud rejected the two-factor code (${second.error || `result ${second.result}`}). ` +
+          'Check PCLOUD_TFA_SECRET (or the clock) and try again.',
+        {
+          status: 502,
+          code: 'pcloud_tfa_invalid',
+          details: { method: 'tfa_login', result: second.result, upstream: true },
+        },
+      );
+    }
+    this.health?.recordFailure(err, 'tfa_login');
+    throw err;
+  }
+
+  /** Returns a pCloud token, logging in with username/password when needed. */
   async token() {
     if (this._authToken) return this._authToken;
     if (!this.username || !this.password) {
@@ -105,17 +288,10 @@ export class PCloudClient {
     }
     if (!this._authPromise) {
       this._authPromise = (async () => {
-        // pCloud login parameters are global: username/password must travel
-        // with the getauth request itself, otherwise pCloud returns 1000
-        // ("Log in required"). They are sent only on this login call.
-        const payload = await this.call(
-          'userinfo',
-          { getauth: 1, logout: 1, username: this.username, password: this.password },
-          { auth: false, redactParams: true },
-        );
-        if (!payload.auth) throw upstreamError('pCloud did not return an auth token');
-        this._authToken = payload.auth;
-        // getauth returns a legacy token, which travels in the `auth` parameter.
+        const { auth } = await this.loginPassword();
+        if (!auth) throw upstreamError('pCloud did not return an auth token');
+        this._authToken = auth;
+        // The login endpoint returns a session token, which travels in `auth`.
         this._tokenParam = 'auth';
         this.logger?.info('pCloud login succeeded', { host: this.apiHost });
         return this._authToken;

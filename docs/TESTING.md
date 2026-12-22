@@ -181,7 +181,8 @@ In-memory `files` and `folders` maps, a `calls[]` log, and:
 | `handleDownload` at `/download/:id` | serves links on the same server, including `Range` |
 | `closeAllConnections?.()` in `close()` | **required** — see the flakiness note |
 | both `auth` and `access_token` accepted | the mock accepts either, so tests must assert which parameter `PCloudClient` actually sends (`store.test.js` does) |
-| `getauth` login requires `username`/`password` | mirrors pCloud's global login parameters |
+| `/login` takes `username`/`password` in the POST body | mirrors pCloud; credentials never travel in a query string |
+| `MockPCloud({ tfaSecret })` answers `/login` with `2297` | mirrors a 2FA account; the client must then POST `/tfa_login` with the TOTP code |
 | `listenOnFetchablePort` | retries `listen(0)` if the OS picks a port `fetch` refuses ("bad port") |
 
 ### `times` and retries

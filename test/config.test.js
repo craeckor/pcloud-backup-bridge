@@ -60,6 +60,22 @@ test('username and password are accepted', () => {
   assert.equal(config.encryption.enabled, false);
 });
 
+test('a 2FA secret is accepted as base32 or an otpauth:// URI', () => {
+  const base = { PCLOUD_USERNAME: 'a@b.c', PCLOUD_PASSWORD: 'pw', BRIDGE_API_TOKEN: 'x' };
+  assert.equal(loadConfig({ ...base, PCLOUD_TFA_SECRET: 'JBSWY3DPEHPK3PXP' }).tfaSecret, 'JBSWY3DPEHPK3PXP');
+  const uri = 'otpauth://totp/a@b.c?secret=JBSWY3DPEHPK3PXP&issuer=pCloud';
+  assert.equal(loadConfig({ ...base, PCLOUD_TFA_SECRET: uri }).tfaSecret, uri);
+});
+
+test('an invalid 2FA secret fails at startup, not at the first upload', () => {
+  const base = { PCLOUD_USERNAME: 'a@b.c', PCLOUD_PASSWORD: 'pw', BRIDGE_API_TOKEN: 'x' };
+  // The offending value is a credential and must not be echoed.
+  assert.throws(
+    () => loadConfig({ ...base, PCLOUD_TFA_SECRET: 'not-base32!!' }),
+    (err) => /PCLOUD_TFA_SECRET is not a valid/.test(err.message) && !err.message.includes('not-base32'),
+  );
+});
+
 test('encryption enabled without a key fails', () => {
   assert.throws(
     () => loadConfig({ PCLOUD_AUTH: 't', BRIDGE_API_TOKEN: 'x', PCLOUD_ENCRYPTION_ENABLED: 'true' }),
@@ -194,18 +210,24 @@ test('loadDotEnv overrides an empty environment variable', () => {
   // Regression: exporting `PCLOUD_AUTH=` (or a systemd `Environment=` line with
   // no value) used to shadow the .env value, so the operator saw "no
   // credentials configured" while a valid token sat unread in .env.
+  //
+  // The test runs from an empty temporary cwd: `loadDotEnv` also reads ./.env
+  // and a developer may have a real one in the repository root.
   const dir = mkdtempSync(join(tmpdir(), 'pcb-env-'));
   const file = join(dir, '.env');
-  writeFileSync(file, 'PCLOUD_AUTH=token-from-dotenv\n');
-  const previous = process.env.PCLOUD_AUTH;
+  writeFileSync(file, 'PCB_TEST_AUTH=token-from-dotenv\n');
+  const previous = process.env.PCB_TEST_AUTH;
+  const prevCwd = process.cwd();
   try {
-    process.env.PCLOUD_AUTH = '';
+    process.chdir(dir);
+    process.env.PCB_TEST_AUTH = '';
     const result = loadDotEnv({ path: file });
-    assert.deepEqual(result.keys, ['PCLOUD_AUTH']);
-    assert.equal(process.env.PCLOUD_AUTH, 'token-from-dotenv');
+    assert.ok(result.keys.includes('PCB_TEST_AUTH'));
+    assert.equal(process.env.PCB_TEST_AUTH, 'token-from-dotenv');
   } finally {
-    if (previous === undefined) delete process.env.PCLOUD_AUTH;
-    else process.env.PCLOUD_AUTH = previous;
+    process.chdir(prevCwd);
+    if (previous === undefined) delete process.env.PCB_TEST_AUTH;
+    else process.env.PCB_TEST_AUTH = previous;
     rmSync(dir, { recursive: true, force: true });
   }
 });
@@ -310,20 +332,23 @@ test('parseDotEnv handles comments, quotes, export and escapes', () => {
 test('loadDotEnv does not overwrite existing environment variables', () => {
   const dir = mkdtempSync(join(tmpdir(), 'pcb-dotenv-'));
   const file = join(dir, '.env');
-  writeFileSync(file, 'PCB_TEST_FROM_FILE=file\nPCB_TEST_PRESET=file\n');
-  const saved = process.env.PCB_TEST_PRESET;
+  writeFileSync(file, 'PCB_TEST_A=file\nPCB_TEST_B=file\n');
+  const saved = process.env.PCB_TEST_B;
+  const prevCwd = process.cwd();
   try {
-    process.env.PCB_TEST_PRESET = 'env';
-    delete process.env.PCB_TEST_FROM_FILE;
+    process.chdir(dir);
+    process.env.PCB_TEST_B = 'env';
+    delete process.env.PCB_TEST_A;
     const result = loadDotEnv({ path: file });
     assert.equal(result.loaded, true);
-    assert.equal(process.env.PCB_TEST_FROM_FILE, 'file');
-    assert.equal(process.env.PCB_TEST_PRESET, 'env', 'real env var must win');
-    assert.deepEqual(result.keys, ['PCB_TEST_FROM_FILE']);
+    assert.equal(process.env.PCB_TEST_A, 'file');
+    assert.equal(process.env.PCB_TEST_B, 'env', 'real env var must win');
+    assert.ok(result.keys.includes('PCB_TEST_A'));
   } finally {
-    delete process.env.PCB_TEST_FROM_FILE;
-    if (saved === undefined) delete process.env.PCB_TEST_PRESET;
-    else process.env.PCB_TEST_PRESET = saved;
+    process.chdir(prevCwd);
+    delete process.env.PCB_TEST_A;
+    if (saved === undefined) delete process.env.PCB_TEST_B;
+    else process.env.PCB_TEST_B = saved;
     rmSync(dir, { recursive: true, force: true });
   }
 });
@@ -357,11 +382,21 @@ test('loadDotEnv layers --env over ./.env with real env still winning', () => {
 });
 
 test('loadDotEnv tolerates a missing file unless required', () => {
-  const missing = join(tmpdir(), 'pcb-definitely-missing', '.env');
-  const result = loadDotEnv({ path: missing });
-  assert.equal(result.loaded, false);
-  assert.deepEqual(result.keys, []);
-  assert.throws(() => loadDotEnv({ path: missing, required: true }), /Cannot read env file/);
+  const dir = mkdtempSync(join(tmpdir(), 'pcb-missing-'));
+  const missing = join(dir, 'does-not-exist.env');
+  const prevCwd = process.cwd();
+  try {
+    // An empty cwd: otherwise a real ./.env in the repository root would make
+    // this "missing file" test succeed for the wrong reason.
+    process.chdir(dir);
+    const result = loadDotEnv({ path: missing });
+    assert.equal(result.loaded, false);
+    assert.deepEqual(result.keys, []);
+    assert.throws(() => loadDotEnv({ path: missing, required: true }), /Cannot read env file/);
+  } finally {
+    process.chdir(prevCwd);
+    rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 test('login does not require pCloud credentials', () => {

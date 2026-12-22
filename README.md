@@ -169,9 +169,9 @@ After approving, the token is in the URL fragment (`#access_token=...`).
 
 > **Token parameter.** OAuth2 tokens must be sent as `access_token=`, not
 > `auth=`. The bridge handles this automatically: a token supplied via
-> `PCLOUD_AUTH` is sent as `access_token`, while a token obtained from
-> `getauth` (username/password login) is sent as `auth`. Sending an OAuth token
-> as `auth` fails with `2000 Log in failed`.
+> `PCLOUD_AUTH` is sent as `access_token`, while a session token obtained from
+> `/login` (username/password login, with or without 2FA) is sent as `auth`.
+> Sending an OAuth token as `auth` fails with `2000 Log in failed`.
 
 ---
 
@@ -267,10 +267,45 @@ PCLOUD_USERNAME=you@example.com
 PCLOUD_PASSWORD=...
 ```
 
-The bridge logs in once and caches the token in memory. Only use this over TLS:
-pCloud's login parameters travel in the request query string, exactly like a
-token would. A returned token is sent as `auth=` (legacy token), not
-`access_token=`.
+The bridge logs in once and caches the token in memory. Only use this over TLS.
+The login parameters are POSTed in a form-encoded body (never the query string),
+and both `/login` and `/tfa_login` are used; a returned token is sent as `auth=`.
+
+#### Accounts with two-factor authentication
+
+pCloud answers a 2FA-enabled account with result `2297` and a short-lived
+challenge `token`; the password-only `userinfo?getauth=1` form answers `1022
+Please provide 'code'` and does **not** accept a code. The working exchange is:
+
+```
+POST /login    username=...&password=...        -> { result: 2297, tfatype: 2, token: ... }
+POST /tfa_login token=...&code=123456           -> { result: 0, auth: ... }
+```
+
+Set `PCLOUD_TFA_SECRET` to the account's TOTP secret — either the bare base32
+secret or the whole `otpauth://totp/...?secret=...` URI from the authenticator
+QR code. The bridge computes the 6-digit code (RFC 6238, HMAC-SHA1, 30 s) for
+each login; the secret is validated at startup so a typo fails immediately.
+Without the secret, a 2FA account fails with `pcloud_tfa_required` explaining
+exactly what to set — it does not hang.
+
+```bash
+PCLOUD_TFA_SECRET=otpauth://totp/you@example.com?secret=BASE32SECRET&issuer=pCloud
+# or just the secret:
+PCLOUD_TFA_SECRET=BASE32SECRET
+```
+
+To mint a token once without leaving the secret in the environment:
+
+```bash
+node bin/pcloud-backup.js login-password --code 123456 --trust-device
+# prints PCLOUD_AUTH=..., PCLOUD_API_HOST=..., PCLOUD_LOCATION=...
+```
+
+`--code` overrides `PCLOUD_TFA_SECRET`; `--trust-device` asks pCloud to remember
+the device and skip the code next time. The printed `PCLOUD_AUTH` is a session
+token: it is sent as `auth=` and, unlike an OAuth bearer token, `pcloud-backup
+token` can list its expiry dates through `listtokens`.
 
 > **Data centre matters.** US accounts use `api.pcloud.com`, EU accounts use
 > `eapi.pcloud.com`. Set `PCLOUD_LOCATION=us|eu` or `PCLOUD_API_HOST` explicitly.
@@ -287,6 +322,7 @@ full list.
 | --- | --- | --- |
 | `PCLOUD_AUTH` | — | Bearer token (recommended) |
 | `PCLOUD_USERNAME` / `PCLOUD_PASSWORD` | — | Alternative login |
+| `PCLOUD_TFA_SECRET` | — | TOTP secret (base32 or `otpauth://` URI) for 2FA accounts |
 | `PCLOUD_LOCATION` | `us` | `us` or `eu` |
 | `PCLOUD_API_HOST` | derived | Explicit API host |
 | `PCLOUD_BACKUP_FOLDER` | `/Backups` | Root folder for all backups (whitespace-only is treated as unset) |

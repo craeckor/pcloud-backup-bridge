@@ -236,9 +236,11 @@ disagree, CONTRIBUTING.md is authoritative and this list is stale.
     metadata; `readMetadata` probes 64 KiB and re-fetches the exact header
     length when the header says it is larger, instead of misreporting a valid
     object as truncated.
-36. **pCloud login sends `username`/`password` on the `getauth` call, and only
-    there.** Login parameters are global; omitting them fails with result 1000,
-    and echoing them into an error would leak the password.
+36. **pCloud login sends `username`/`password` in the `/login` POST body, and
+    only there.** Login parameters are global; omitting them fails with result
+    1000, and echoing them into an error would leak the password. A 2FA account
+    is answered with `2297` and a challenge `token`, exchanged at `/tfa_login`
+    for a session token; `userinfo?getauth=1` answers `1022` and takes no code.
 37. **`/health` exposes liveness, not configuration.** It is unauthenticated, so
     it omits the backup folder, API host, and internal error detail, answers only
     `GET`/`HEAD`, and does not consume a concurrency slot.

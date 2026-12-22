@@ -192,11 +192,23 @@ Convenience wrappers for Buffers. `decryptBuffer` returns
 ### `new PCloudClient({ apiHost, auth?, username?, password?, logger?, fetchImpl?, retryBaseDelayMs?, health? })`
 
 **`_tokenParam`**: if `auth` is given it is an OAuth token → `access_token=`.
-Otherwise the client logs in with user/password via `getauth` and switches to
-`auth=`. The global `username`/`password` parameters travel on that `getauth`
-call (pCloud requires them there); they are never sent on later calls, and are
-redacted from any transport error. This is not cosmetic: sending an OAuth token
-as `auth` returns result `2000`.
+Otherwise the client logs in with user/password via `POST /login` and switches
+to `auth=`. Credentials travel in the form-encoded body, never the query
+string; they are never sent on later calls and are redacted from any transport
+error. This is not cosmetic: sending an OAuth token as `auth` returns result
+`2000`.
+
+**Two-factor authentication.** A 2FA-enabled account answers `/login` with
+result `2297` and a short-lived challenge `token`. `loginPassword()` then POSTs
+`/tfa_login` with `token` and the 6-digit code, computed from `tfaSecret`
+(`PCLOUD_TFA_SECRET`, base32 or `otpauth://` URI) via `src/pcloud/totp.js`. Without
+a secret and without an explicit `code` it throws `pcloud_tfa_required`; a code
+pCloud rejects is `pcloud_tfa_invalid` (result `2012`). The legacy
+`userinfo?getauth=1` form answers a 2FA account with `1022` and accepts no code
+— do not "fix" the login by going back to it.
+
+`tfaSecret` is validated at startup (`loadConfig`) so a typo fails as
+`invalid_config` rather than as a rejected code during the first upload.
 
 `apiHost` may include a scheme (`http://…`), which is how tests point it at a
 mock. `scheme` defaults to `https`. A non-loopback `http://` host is refused

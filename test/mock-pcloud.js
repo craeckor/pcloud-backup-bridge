@@ -41,10 +41,22 @@ export async function listenOnFetchablePort(server, host = '127.0.0.1') {
 }
 
 export class MockPCloud {
-  constructor({ auth = 'test-token', username = 'user', password = 'pass', quota = 10 * 1024 ** 4 } = {}) {
+  constructor({
+    auth = 'test-token',
+    username = 'user',
+    password = 'pass',
+    tfaCode = '',
+    tfaSecret = '',
+    quota = 10 * 1024 ** 4,
+  } = {}) {
     this.auth = auth;
     this.username = username;
     this.password = password;
+    // When tfaCode (or tfaSecret) is set, /login answers 2297 and expects
+    // /tfa_login with the 6 digit code, exactly like a 2FA-enabled account.
+    this.tfaCode = tfaCode;
+    this.tfaSecret = tfaSecret;
+    this.tfaTokens = new Set();
     this.quota = quota;
     this.files = new Map(); // fileid -> { fileid, name, folderid, data, created, modified, hash }
     this.folders = new Map([[0, { folderid: 0, name: '/', parent: null }]]);
@@ -158,7 +170,17 @@ export class MockPCloud {
   async _handle(req, res) {
     const url = new URL(req.url, `http://${req.headers.host}`);
     const method = url.pathname.replace(/^\//, '');
-    this.calls.push({ method, query: Object.fromEntries(url.searchParams) });
+
+    // Login endpoints take their parameters in a form-encoded body, not the
+    // query string (a password in a URL is recorded everywhere).
+    let bodyParams = {};
+    if (req.method === 'POST' && /x-www-form-urlencoded/i.test(req.headers['content-type'] || '')) {
+      const chunks = [];
+      for await (const chunk of req) chunks.push(chunk);
+      bodyParams = Object.fromEntries(new URLSearchParams(Buffer.concat(chunks).toString('utf8')));
+    }
+    const query = { ...Object.fromEntries(url.searchParams), ...bodyParams };
+    this.calls.push({ method, query, fromBody: bodyParams });
 
     if (this.delayMs && this.delayMethods?.includes(method)) {
       await new Promise((r) => setTimeout(r, this.delayMs));
@@ -175,16 +197,47 @@ export class MockPCloud {
       return this._json(res, 200, { result: 0, api: [this.host], binapi: [] });
     }
 
-    const auth = url.searchParams.get('auth') ?? url.searchParams.get('access_token');
+    if (method === 'login') {
+      if (query.username !== this.username || query.password !== this.password) {
+        return this._json(res, 200, { result: 2000, error: 'Log in failed.' });
+      }
+      if (this.tfaCode || this.tfaSecret) {
+        const token = `tfa-${this.tfaTokens.size + 1}`;
+        this.tfaTokens.add(token);
+        return this._json(res, 200, {
+          result: 2297,
+          userid: 42,
+          tfatype: 2,
+          token,
+          hasdevices: true,
+          error: 'Two factor authentication required.',
+        });
+      }
+      return this._json(res, 200, { result: 0, auth: this.auth, userid: 42, email: 'test@example.com' });
+    }
+
+    if (method === 'tfa_login') {
+      if (!this.tfaTokens.has(String(query.token ?? ''))) {
+        return this._json(res, 200, { result: 2000, error: 'Log in failed.' });
+      }
+      const { totpCode } = await import('../src/pcloud/totp.js');
+      const expected = this.tfaCode || totpCode(this.tfaSecret);
+      if (String(query.code ?? '') !== expected) {
+        return this._json(res, 200, { result: 2012, error: "Invalid 'code' provided." });
+      }
+      this.tfaTokens.delete(query.token);
+      return this._json(res, 200, { result: 0, auth: this.auth, userid: 42, email: 'test@example.com' });
+    }
+
+    const auth = query.auth ?? query.access_token;
     // Login must not carry an old token: getauth is an unauthenticated call.
-    if (method === 'userinfo' && url.searchParams.get('getauth') && auth) {
+    if (method === 'userinfo' && query.getauth && auth) {
       return this._json(res, 200, { result: 2000, error: 'Log in failed.' });
     }
-    if (method === 'userinfo' && !auth && url.searchParams.get('getauth')) {
-      // Login: pCloud requires the global username/password parameters on the
-      // getauth call; without them it answers 1000 ("Log in required").
-      const u = url.searchParams.get('username');
-      const p = url.searchParams.get('password');
+    if (method === 'userinfo' && !auth && query.getauth) {
+      // Legacy getauth login: pCloud requires username/password on the call.
+      const u = query.username;
+      const p = query.password;
       if (u !== this.username || p !== this.password) {
         return this._json(res, 200, { result: 1000, error: 'Log in required.' });
       }

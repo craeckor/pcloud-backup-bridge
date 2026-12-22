@@ -195,13 +195,13 @@ source of confusion:
 | Credential | Env var | Used by | Notes |
 | --- | --- | --- | --- |
 | pCloud OAuth token | `PCLOUD_AUTH` | `PCloudClient` | sent as `access_token=` |
-| pCloud legacy token | (from `getauth`) | `PCloudClient` | sent as `auth=` |
-| pCloud user/password | `PCLOUD_USERNAME`/`_PASSWORD` | `PCloudClient` | lazily calls `getauth` |
+| pCloud session token | (from `/login`) | `PCloudClient` | sent as `auth=` |
+| pCloud user/password | `PCLOUD_USERNAME`/`_PASSWORD`/`_TFA_SECRET` | `PCloudClient` | lazily POSTs `/login` (then `/tfa_login` if 2FA) |
 | Bridge API token | `BRIDGE_API_TOKEN` | `src/http/auth.js` | clients → bridge only |
 
 `PCloudClient` resolves its token once (memoised promise, so concurrent first
 calls do not each log in) and records the correct query parameter for the token
-type. `getauth` returns a *legacy* token, which is why the parameter is per
+type. `/login` returns a session token, which is why the parameter is per
 instance rather than a constant.
 
 The bridge token is checked in constant time against a SHA-256 digest, accepting
@@ -342,7 +342,9 @@ The HTTP layer serialises `AppError.toJSON()` as
 
 | Method | Called from | Purpose |
 | --- | --- | --- |
-| `userinfo` | `client.userinfo`, `getauth` path | account, quota, login |
+| `userinfo` | `client.userinfo` | account, quota |
+| `login` | `client.loginPassword` | username/password login (result `2297` = 2FA challenge) |
+| `tfa_login` | `client.loginPassword` | exchanges the 2FA challenge `token` + TOTP `code` for a session token |
 | `getapiserver` | `client.getApiServer` | host discovery |
 | `createfolderifnotexists` | `store.ensureFolder` | build the backup tree (idempotent) |
 | `listfolder` | `store.list`, `_findFile`, `/api/v1/folders` | listings |

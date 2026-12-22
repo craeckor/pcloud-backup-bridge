@@ -21,6 +21,7 @@ export function createApp({ config = loadConfig(), logger, fetchImpl } = {}) {
     auth: config.auth,
     username: config.username,
     password: config.password,
+    tfaSecret: config.tfaSecret,
     logger: log.child({ component: 'pcloud' }),
     fetchImpl,
     health,
