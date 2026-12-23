@@ -1,131 +1,56 @@
-import { readFileSync } from 'node:fs';
-import { resolve } from 'node:path';
 import { AppError } from './util/errors.js';
 import { trimTrailingSlashes } from './util/text.js';
 import { totpFromConfig } from './pcloud/totp.js';
+import { parseDotEnv } from './env/parse.js';
+import { EnvManager } from './env/manager.js';
 
 const LOCATION_HOSTS = {
   us: 'api.pcloud.com',
   eu: 'eapi.pcloud.com',
 };
 
+export { parseDotEnv };
+
 /**
- * Parses a .env file into a plain object.
+ * Loads .env file(s) into process.env, decrypting `enc:v1:` values.
  *
- * Supports `KEY=value`, `export KEY=value`, `#` comments, blank lines, and
- * single/double quoted values. Double-quoted values understand \n, \r, \t and
- * \\ escapes. A `#` inside an unquoted value starts a trailing comment only
- * when preceded by whitespace, so `KEY=abc#def` keeps the hash.
- */
-export function parseDotEnv(text) {
-  const out = {};
-  for (const rawLine of text.split(/\r?\n/)) {
-    const line = rawLine.trim();
-    if (!line || line.startsWith('#')) continue;
-    const withoutExport = line.startsWith('export ') ? line.slice(7).trim() : line;
-    const eq = withoutExport.indexOf('=');
-    if (eq <= 0) continue;
-    const key = withoutExport.slice(0, eq).trim();
-    if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(key)) continue;
-    let value = withoutExport.slice(eq + 1).trim();
-
-    if (value.startsWith('"')) {
-      // Decode escapes left-to-right in one pass. Replacing `\\n` before `\\\\`
-      // turned a literal Windows path like "c:\\new\\pass" into a newline, and
-      // lastIndexOf('"') picked the quote from a trailing `# "comment"` instead
-      // of the closing quote.
-      let out = '';
-      let closed = false;
-      for (let i = 1; i < value.length; i += 1) {
-        const ch = value[i];
-        if (ch === '\\' && i + 1 < value.length) {
-          const next = value[i + 1];
-          if (next === 'n') out += '\n';
-          else if (next === 'r') out += '\r';
-          else if (next === 't') out += '\t';
-          else if (next === '\\') out += '\\';
-          else if (next === '"') out += '"';
-          else out += next;
-          i += 1;
-          continue;
-        }
-        if (ch === '"') {
-          closed = true;
-          break;
-        }
-        out += ch;
-      }
-      if (closed) value = out;
-    } else if (value.startsWith("'")) {
-      const end = value.indexOf("'", 1);
-      if (end > 0) value = value.slice(1, end);
-    } else {
-      const hash = value.search(/\s#/);
-      if (hash !== -1) value = value.slice(0, hash).trim();
-    }
-    out[key] = value;
-  }
-  return out;
-}
-
-/**
- * Loads a .env file into process.env without overwriting variables that are
- * already set, so real environment variables always win.
+ * Kept as the synchronous compatibility entry point. New code that needs live
+ * reloads should use `EnvManager` (see `bin/pcloud-backup.js`).
+ *
+ * Precedence (highest first): real environment variables, the file passed with
+ * `--env`, `./.env`.
  *
  * @param {object} [options]
  * @param {string} [options.path] explicit file path
- * @param {boolean} [options.required] throw when the file is missing
- * @returns {{loaded:boolean, path:string, keys:string[]}}
+ * @param {boolean} [options.required] throw when the explicit file is missing
+ * @param {object} [options.env] target environment (defaults to process.env)
+ * @param {string} [options.keyFile] explicit key file path
+ * @param {boolean} [options.watch] keep watching the file for changes
+ * @returns {{loaded:boolean, path:string, keys:string[], manager?: EnvManager, encryptedKeys:string[]}}
  */
-export function loadDotEnv({ path, required = false } = {}) {
-  // Precedence (highest first): real environment variables, the file passed
-  // with --env, ./.env. Merge in ascending priority, then apply only to keys
-  // that are genuinely unset (or empty) in the real environment.
-  const cwdFile = resolve(process.cwd(), '.env');
-  const explicitFile = path ? resolve(path) : null;
-  const ordered = explicitFile && explicitFile !== cwdFile ? [cwdFile, explicitFile] : [explicitFile || cwdFile];
-
-  const merged = new Map();
-  let loaded = false;
-  let loadedPath = explicitFile || ordered[0];
-  for (const file of ordered) {
-    const isExplicit = file === explicitFile;
-    const result = readEnvFile(file, { required: isExplicit && required });
-    if (!result.loaded) continue;
-    loaded = true;
-    loadedPath = file;
-    for (const [key, value] of Object.entries(result.values)) merged.set(key, value);
-  }
-  if (!loaded) return { loaded: false, path: loadedPath, keys: [] };
-
-  const keys = [];
-  for (const [key, value] of merged) {
-    // Empty string counts as unset, matching the historic behaviour: a shell
-    // that exports `PCLOUD_AUTH=` would otherwise shadow .env.
-    const current = process.env[key];
-    if (current === undefined || current.trim() === '') {
-      process.env[key] = value;
-      keys.push(key);
-    }
-  }
-  return { loaded: true, path: loadedPath, keys };
-}
-
-/** Parses one env file and returns its key/value pairs. */
-function readEnvFile(file, { required = false } = {}) {
-  let text;
-  try {
-    text = readFileSync(file, 'utf8');
-  } catch (err) {
-    if (required) {
-      throw new AppError(`Cannot read env file ${file}: ${err.message}`, {
-        status: 500,
-        code: 'invalid_config',
-      });
-    }
-    return { loaded: false, path: file, values: {} };
-  }
-  return { loaded: true, path: file, values: parseDotEnv(text) };
+export function loadDotEnv({
+  path,
+  required = false,
+  env = process.env,
+  keyFile,
+  watch: watchEnabled = false,
+  autoEncrypt,
+  encryptPlaintext = false,
+  logger,
+} = {}) {
+  const manager = new EnvManager({
+    path,
+    required,
+    env,
+    keyFile,
+    logger,
+    watch: watchEnabled,
+    autoEncrypt: autoEncrypt ?? watchEnabled,
+    encryptPlaintext,
+  });
+  const result = manager.load();
+  const encryptedKeys = result.loaded ? manager.encryptedKeys : [];
+  return { ...result, manager, encryptedKeys };
 }
 
 function bool(value, fallback = false) {

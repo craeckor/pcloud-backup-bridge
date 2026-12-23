@@ -72,6 +72,8 @@ in the mock so the suite protects it.
 | --- | --- |
 | `container.test.js` | container format, `containerSize` exactness, tamper detection, footer, KDF bounds |
 | `config.test.js` | env parsing, validation, `.env`, `normaliseName`, retention helpers, app wiring |
+| `env.test.js` | `enc:v1:` value encryption, key files, line-preserving rewrite, `EnvManager` load/reload/watch, live layer precedence |
+| `totp.test.js` | RFC 6238 vectors and `otpauth://` URI validation |
 | `store.test.js` | upload/list/open/verify/remove, caches, spooling, client retries/auth, concurrency |
 | `http.test.js` | every route, auth, limits, concurrency cap, health codes |
 | `cli.test.js` | every CLI command via a spawned child process |

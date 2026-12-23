@@ -48,8 +48,41 @@ export function createApp({ config = loadConfig(), logger, fetchImpl } = {}) {
   // never listen, and must not require BRIDGE_API_TOKEN to be configured.
   let server;
   const getServer = () => {
-    server ??= createBridgeServer({ store, config, logger: log.child({ component: 'http' }), health });
+    server ??= createBridgeServer({
+      store,
+      config,
+      logger: log.child({ component: 'http' }),
+      health,
+      getApiToken: () => config.server.apiToken,
+    });
     return server;
+  };
+
+  // Rebuilds config-derived state in place when the .env file changes at
+  // runtime. The object identity of `config` is kept (callers and the router
+  // hold a reference to it), while its properties are replaced.
+  const applyConfig = (nextConfig) => {
+    if (!nextConfig) return;
+    const previous = config;
+    Object.assign(previous, nextConfig);
+    client.updateConfig({
+      apiHost: previous.scheme ? `${previous.scheme}://${previous.apiHost}` : previous.apiHost,
+      scheme: previous.scheme,
+      auth: previous.auth,
+      username: previous.username,
+      password: previous.password,
+      tfaSecret: previous.tfaSecret,
+    });
+    store.updateConfig({
+      backupFolder: previous.backupFolder,
+      encryption: previous.encryption,
+      chunkSize: previous.upload.chunkSize,
+      metadataConcurrency: previous.metadataConcurrency ?? 8,
+      folderCacheSize: previous.cache?.folderEntries ?? 2048,
+    });
+    health.updateConfig({ staleAfterMs: previous.health?.staleAfterMs ?? 15 * 60_000 });
+    log.updateConfig?.({ level: previous.log?.level, format: previous.log?.format });
+    return previous;
   };
 
   return {
@@ -58,6 +91,7 @@ export function createApp({ config = loadConfig(), logger, fetchImpl } = {}) {
     client,
     store,
     health,
+    applyConfig,
     get server() {
       return getServer();
     },

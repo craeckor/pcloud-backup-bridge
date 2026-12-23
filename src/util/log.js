@@ -13,8 +13,8 @@ function timestamp() {
  * fake log line.
  */
 export function createLogger({ level = 'info', format = 'text', stream = process.stderr } = {}) {
-  const threshold = LEVELS[level] ?? LEVELS.info;
-  const json = format === 'json';
+  let threshold = LEVELS[level] ?? LEVELS.info;
+  let json = format === 'json';
 
   // Escape every C0 control character (and DEL), not just newlines: an upstream
   // error or backup name containing ESC can otherwise rewrite the operator's
@@ -67,13 +67,21 @@ export function createLogger({ level = 'info', format = 'text', stream = process
     }
   };
 
+  const updateConfig = ({ level: nextLevel, format: nextFormat } = {}) => {
+    if (nextLevel !== undefined) threshold = LEVELS[nextLevel] ?? LEVELS.info;
+    if (nextFormat !== undefined) json = nextFormat === 'json';
+  };
+
   return {
     level,
+    /** Applies a reloaded log configuration without rebuilding the logger. */
+    updateConfig,
     error: (msg, fields) => emit('error', msg, fields),
     warn: (msg, fields) => emit('warn', msg, fields),
     info: (msg, fields) => emit('info', msg, fields),
     debug: (msg, fields) => emit('debug', msg, fields),
     child: (base) => ({
+      updateConfig: (options) => updateConfig(options),
       error: (msg, f) => emit('error', msg, { ...base, ...f }),
       warn: (msg, f) => emit('warn', msg, { ...base, ...f }),
       info: (msg, f) => emit('info', msg, { ...base, ...f }),
@@ -83,6 +91,7 @@ export function createLogger({ level = 'info', format = 'text', stream = process
 }
 
 export const silentLogger = {
+  updateConfig() {},
   error() {},
   warn() {},
   info() {},

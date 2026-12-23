@@ -5,6 +5,55 @@ import { existsSync } from 'node:fs';
 import { join } from 'node:path';
 import { startCliHarness } from './cli-harness.js';
 
+test('CLI: env keygen/encrypt/show/decrypt round-trip in a scratch dir', async () => {
+  const { mkdtempSync, writeFileSync, rmSync, readFileSync } = await import('node:fs');
+  const { tmpdir } = await import('node:os');
+  const { spawn } = await import('node:child_process');
+  const dir = mkdtempSync(join(tmpdir(), 'pcb-cli-env-'));
+  const script = new URL('../bin/pcloud-backup.js', import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, '$1');
+  const run = (args) =>
+    new Promise((resolve) => {
+      const child = spawn(process.execPath, [script, ...args], {
+        cwd: dir,
+        env: { PATH: process.env.PATH, SystemRoot: process.env.SystemRoot },
+      });
+      let stdout = '';
+      let stderr = '';
+      child.stdout.on('data', (d) => (stdout += d));
+      child.stderr.on('data', (d) => (stderr += d));
+      child.on('close', (code) => resolve({ code, stdout, stderr }));
+    });
+
+  try {
+    writeFileSync(join(dir, '.env'), 'PCLOUD_AUTH=secret-value\nEMPTY=\n');
+    assert.equal((await run(['env', 'keygen'])).code, 0);
+
+    const encrypted = await run(['env', 'encrypt', '--in-place']);
+    assert.equal(encrypted.code, 0, encrypted.stderr);
+    const onDisk = readFileSync(join(dir, '.env'), 'utf8');
+    assert.match(onDisk, /PCLOUD_AUTH=enc:v1:/);
+    assert.doesNotMatch(onDisk, /secret-value/);
+
+    const shown = await run(['env', 'show', '--json']);
+    assert.equal(shown.code, 0, shown.stderr);
+    assert.equal(JSON.parse(shown.stdout).values.PCLOUD_AUTH, 'secret-value');
+
+    const decrypted = await run(['env', 'decrypt']);
+    assert.equal(decrypted.code, 0, decrypted.stderr);
+    assert.match(decrypted.stdout, /PCLOUD_AUTH=secret-value/);
+
+    const status = await run(['env', 'status', '--json']);
+    assert.equal(status.code, 0, status.stderr);
+    assert.equal(JSON.parse(status.stdout).encrypted, 1);
+
+    const exported = await run(['env', 'export-key', '--public', '--json']);
+    assert.equal(exported.code, 0, exported.stderr);
+    assert.match(JSON.parse(exported.stdout).value, /^[A-Za-z0-9_-]{40,}$/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test('CLI: keygen prints a 32 byte base64 key', async () => {
   const h = await startCliHarness();
   try {

@@ -102,6 +102,53 @@ export class PCloudClient {
     this._authPromise = null;
   }
 
+  /**
+   * Applies a reloaded configuration to the live client.
+   *
+   * Called when the encrypted .env file changes while the bridge is running.
+   * The cached credential is dropped whenever the credential material changed,
+   * so a rotated PCLOUD_AUTH takes effect on the next call and an in-flight
+   * login attempt from the old credentials cannot win a race with the new ones.
+   */
+  updateConfig({ apiHost, scheme, auth, username, password, tfaSecret } = {}) {
+    const before = {
+      scheme: this.scheme,
+      apiHost: this.apiHost,
+      auth: this.auth,
+      username: this.username,
+      password: this.password,
+      tfaSecret: this.tfaSecret,
+    };
+    if (scheme !== undefined) this.scheme = scheme;
+    if (apiHost !== undefined) {
+      const schemeMatch = /^(https?):\/\//i.exec(apiHost);
+      if (schemeMatch) this.scheme = schemeMatch[1].toLowerCase();
+      this.apiHost = trimTrailingSlashes(apiHost.replace(/^https?:\/\//i, ''));
+    }
+    if (auth !== undefined) this.auth = auth || '';
+    if (username !== undefined) this.username = username || '';
+    if (password !== undefined) this.password = password || '';
+    if (tfaSecret !== undefined) this.tfaSecret = tfaSecret || '';
+
+    const credentialsChanged =
+      before.auth !== this.auth ||
+      before.username !== this.username ||
+      before.password !== this.password ||
+      before.tfaSecret !== this.tfaSecret ||
+      before.scheme !== this.scheme ||
+      before.apiHost !== this.apiHost;
+    if (credentialsChanged) {
+      // Drop any cached session token and in-flight login: the next call must
+      // use the new credential, not the one that was valid a moment ago.
+      this._authToken = this.auth;
+      // An explicit PCLOUD_AUTH is an OAuth bearer token (`access_token`);
+      // without one the client logs in with username/password and receives a
+      // session token (`auth`). Recompute the parameter on every rotation.
+      this._tokenParam = this.auth ? 'access_token' : 'auth';
+      this._authPromise = null;
+    }
+  }
+
   get baseUrl() {
     return `${this.scheme}://${this.apiHost}`;
   }

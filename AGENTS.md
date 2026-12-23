@@ -80,6 +80,10 @@ src/http/server.js           node:http server, auth gate, concurrency cap
 src/http/router.js           route table + handlers
 src/http/respond.js          JSON body read/write helpers
 src/http/auth.js             constant-time bearer token check
+src/env/crypto.js            X25519+HKDF+AES-256-GCM for enc:v1: .env values
+src/env/parse.js             .env parser + line-preserving document rewriter
+src/env/vault.js             env key files, encrypt/decrypt text and values
+src/env/manager.js           EnvManager: layered load, live watch, reload
 src/util/errors.js           AppError + pCloud result-code mapping
 src/util/health.js           HealthMonitor feeding /health
 src/util/progress.js         TTY progress line for upload/download
@@ -248,6 +252,15 @@ disagree, CONTRIBUTING.md is authoritative and this list is stale.
 38. **scrypt derivations are serialised process-wide.** The per-derivation
     memory cap is 1 GiB, so parallel derivations in a listing would multiply it
     by `metadataConcurrency`. The format and key derivation are unchanged.
+39. **`.env` encryption (enc:v1:) is per value and versioned.** X25519 ECIES +
+    HKDF-SHA256 + AES-256-GCM, fresh ephemeral key and nonce per value, ASCII
+    token. `enc:v1:` tokens must stay decryptable forever. `PCB_ENV_*` key
+    variables and empty values are never encrypted.
+40. **A live `.env` reload never loses a working config.** Invalid reloads are
+    logged and ignored; a real environment variable wins over the file; a
+    plaintext value written to an encrypted file is re-encrypted in place.
+    Rotating a credential drops cached tokens/logins and cached decrypted
+    headers so the next request uses the new value.
 
 Full rationale: [docs/CONTRIBUTING.md#invariants](docs/CONTRIBUTING.md#invariants).
 

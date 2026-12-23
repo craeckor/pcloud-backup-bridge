@@ -12,8 +12,9 @@ import { sendError, sendJson } from './respond.js';
  * @param {object} options.config
  * @param {object} options.logger
  */
-export function createBridgeServer({ store, config, logger, health }) {
-  if (!config.server.apiToken) {
+export function createBridgeServer({ store, config, logger, health, getApiToken }) {
+  const resolveToken = typeof getApiToken === 'function' ? getApiToken : () => config.server.apiToken;
+  if (!resolveToken()) {
     throw new AppError(
       'BRIDGE_API_TOKEN must be set: the bridge exposes your backups and must not run unauthenticated.',
       { status: 500, code: 'invalid_config' },
@@ -22,7 +23,7 @@ export function createBridgeServer({ store, config, logger, health }) {
 
   const startedAt = Date.now();
   const router = buildRouter({ store, config, logger, startedAt, health });
-  const authenticate = createAuth({ token: config.server.apiToken, logger });
+  const authenticate = createAuth({ token: resolveToken, logger });
 
   // Bound the number of requests in flight. Each upload/download holds stream
   // buffers, so an unbounded queue would let a burst of clients exhaust RAM.

@@ -61,6 +61,11 @@ export class HealthMonitor {
     this.transfers = { uploadsActive: 0, downloadsActive: 0, uploadsFailed: 0, downloadsFailed: 0 };
   }
 
+  /** Applies a reloaded stale window without resetting live counters. */
+  updateConfig({ staleAfterMs } = {}) {
+    if (staleAfterMs !== undefined) this.staleAfterMs = staleAfterMs;
+  }
+
   recordSuccess(method) {
     this.totalCalls += 1;
     this.lastActivityAt = Date.now();

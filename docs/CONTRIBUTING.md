@@ -427,6 +427,32 @@ concurrency slot (so traffic cannot make the container look unhealthy).
 
 ---
 
+### 41. `.env` encryption is per value and versioned
+
+`enc:v1:` values use X25519 ECIES + HKDF-SHA256 + AES-256-GCM with a fresh
+ephemeral key and nonce per value. Tokens are printable ASCII. Existing `enc:v1:`
+tokens must stay decryptable forever; a layout change needs a new prefix.
+`PCB_ENV_*` key variables and empty values are never encrypted.
+
+*Why:* each value is self-contained, so a single credential can be rotated
+without re-encrypting the rest, and a leaked value reveals nothing about the
+others. The key stays separate from the file, so a committed `.env` alone is
+useless without `.env.key` or `PCB_ENV_PRIVATE_KEY`.
+
+### 42. A live `.env` reload never loses a working configuration
+
+`serve` re-reads the env file on change, decrypts it, re-encrypts plaintext
+values written into an already-encrypted file, and applies the result through
+`createApp().applyConfig(loadConfig(process.env))`. A reload that fails
+validation is logged and the previous configuration stays active. Real
+environment variables still win; keys removed from the file are unset. Rotating
+a credential drops cached tokens/logins and cached decrypted headers.
+
+*Why:* editing `.env` on a server should not require restarting a bridge that
+may be mid-upload, and a typo must not take a working service down.
+
+---
+
 ## Adding an HTTP endpoint
 
 1. Add the route in `buildRouter` ([src/http/router.js](../src/http/router.js)).

@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-import { createReadStream, createWriteStream, existsSync, statSync } from 'node:fs';
+import { chmodSync, createReadStream, createWriteStream, existsSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { mkdir, rename, rm } from 'node:fs/promises';
 import { dirname, resolve } from 'node:path';
 import { pipeline } from 'node:stream/promises';
@@ -8,12 +8,24 @@ import { randomBytes } from 'node:crypto';
 import process from 'node:process';
 
 import { createApp, loadConfig } from '../src/index.js';
-import { sweepOrphanedSpools } from '../src/store/backup-store.js';
 import { loadDotEnv } from '../src/config.js';
+import { sweepOrphanedSpools } from '../src/store/backup-store.js';
 import { AppError } from '../src/util/errors.js';
 import { formatBytes, normaliseName } from '../src/util/bytes.js';
 import { createProgressReporter } from '../src/util/progress.js';
 import { createLogger } from '../src/util/log.js';
+import { EnvManager } from '../src/env/manager.js';
+import {
+  createEnvKeyFile,
+  decryptEnvText,
+  defaultEnvKeyPath,
+  encryptEnvText,
+  isEncryptedEnvValue,
+  listPlaintextKeys,
+  resolveEnvKey,
+  writeEnvKeyFile,
+} from '../src/env/vault.js';
+import { parseDotEnv } from '../src/env/parse.js';
 
 const USAGE = `pcloud-backup — bridge between your servers and pCloud
 
@@ -42,14 +54,36 @@ Usage:
   pcloud-backup token                     Show token status and expiry
   pcloud-backup check                     Validate configuration and connectivity
 
+  pcloud-backup env keygen                Create a key pair for encrypted .env values
+  pcloud-backup env encrypt [--in-place] [--key-file PATH] [FILE]
+                                          Encrypt plaintext values in a .env file
+  pcloud-backup env decrypt [--in-place] [--key-file PATH] [FILE]
+                                          Write a decrypted copy (or rewrite in place)
+  pcloud-backup env show [--key-file PATH] [FILE]
+                                          Print decrypted values (never values of keys)
+  pcloud-backup env status [--key-file PATH] [FILE]
+                                          Show which values are encrypted / plaintext
+  pcloud-backup env export-key [--out PATH] [--public]
+                                          Export the private (or public) key
+  pcloud-backup env import-key [--key-file PATH] [--public-key VALUE | --private-key VALUE]
+                                          Import a key into the key file
+  pcloud-backup env export [--decrypted] [FILE]
+                                          Print the env file (encrypted, or decrypted)
+  pcloud-backup env watch [FILE]          Encrypt plaintext values as they appear
+                                          (serve watches automatically)
+
 Global options:
   --json          Machine readable output
   --env <path>    Read configuration from this file (in addition to ./.env)
+  --key-file PATH Key file holding the env encryption key (default .env.key)
   --no-progress   Disable the upload/download progress line
   --verbose       Debug logging
 
 Configuration is read from environment variables, and from a .env file in the
-working directory (real environment variables take precedence).`;
+working directory (real environment variables take precedence). Values prefixed
+with enc:v1: are decrypted automatically using PCB_ENV_PRIVATE_KEY or the
+key file next to the .env. serve watches the file, applies changes without a
+restart, and encrypts plaintext values in place when a key is configured.`;
 
 // Flags that never take a value. Any `--flag` not followed by `--` used to
 // consume the next token, so `upload --json file` / `download --json 123 out`
@@ -63,6 +97,10 @@ const BOOLEAN_FLAGS = new Set([
   'dry-run',
   'include-unreadable',
   'trust-device',
+  'in-place',
+  'decrypted',
+  'public',
+  'force',
 ]);
 
 function parseArgs(argv) {
@@ -121,6 +159,296 @@ function table(rows, columns) {
   return out2.join('\n');
 }
 
+function envFileFor(flags, positional) {
+  return resolve(positional[0] || flags.env || '.env');
+}
+
+function readTextFile(file) {
+  try {
+    return readFileSync(file, 'utf8');
+  } catch (err) {
+    throw new AppError(`Cannot read env file ${file}: ${err.message}`, {
+      status: 400,
+      code: 'bad_request',
+    });
+  }
+}
+
+function writeTextFile(file, text) {
+  let mode;
+  try {
+    mode = statSync(file).mode & 0o777;
+  } catch {
+    mode = undefined;
+  }
+  writeFileSync(file, text, { encoding: 'utf8', ...(mode !== undefined ? { mode } : {}) });
+  if (mode !== undefined) {
+    try {
+      chmodSync(file, mode);
+    } catch {
+      // Windows: best effort.
+    }
+  }
+}
+
+function keyContext(flags, file) {
+  return resolveEnvKey({
+    envFile: file,
+    env: process.env,
+    keyFile: flags['key-file'],
+  });
+}
+
+/** Returns key material, creating a key file when the caller is converting a file. */
+function ensureKeyForFile(flags, file, { create = false } = {}) {
+  let key = keyContext(flags, file);
+  if ((!key.privateKey && !key.publicKey) && create) {
+    const created = createEnvKeyFile({
+      envFile: file,
+      keyFile: flags['key-file'],
+      force: Boolean(flags.force),
+    });
+    key = { privateKey: created.privateKey, publicKey: created.publicKey, keyFile: created.path };
+  }
+  return key;
+}
+
+async function runEnvCommand({ flags, positional }) {
+  const sub = positional.shift();
+  if (!sub || flags.help) {
+    process.stdout.write(
+      [
+        'Usage: pcloud-backup env <command> [file]',
+        '',
+        '  keygen                      Create a key pair in .env.key (or --key-file)',
+        '  encrypt [FILE] [--in-place] Encrypt plaintext values (stdout unless --in-place)',
+        '  decrypt [FILE] [--in-place] Decrypt values (stdout unless --in-place)',
+        '  show [FILE]                 Print decrypted KEY=value pairs',
+        '  status [FILE]               Show which values are encrypted',
+        '  export-key [--out PATH] [--public]',
+        '  import-key [--private-key V | --public-key V] [--key-file PATH]',
+        '  export [FILE] [--decrypted] Print the env file encrypted or decrypted',
+        '  watch [FILE]                Encrypt plaintext entries and watch for changes',
+        '',
+        'Key precedence: PCB_ENV_PRIVATE_KEY/PCB_ENV_PUBLIC_KEY, --key-file,',
+        'PCB_ENV_KEY_FILE, then .env.key next to the env file.',
+        '',
+      ].join('\n'),
+    );
+    return 0;
+  }
+
+  const file = envFileFor(flags, positional);
+  const keyFile = flags['key-file'] || defaultEnvKeyPath(file);
+
+  switch (sub) {
+    case 'keygen': {
+      const created = createEnvKeyFile({
+        envFile: file,
+        keyFile: flags['key-file'],
+        force: Boolean(flags.force),
+      });
+      out(
+        flags,
+        {
+          keyFile: created.path,
+          publicKey: created.publicKey,
+          privateKey: created.privateKey,
+        },
+        [
+          `Env encryption key created: ${created.path}`,
+          `PCB_ENV_PUBLIC_KEY=${created.publicKey}`,
+          `PCB_ENV_PRIVATE_KEY=${created.privateKey}`,
+          'Keep the private key secret; back it up somewhere safe.',
+        ].join('\n'),
+      );
+      return 0;
+    }
+
+    case 'encrypt': {
+      const text = readTextFile(file);
+      const key = ensureKeyForFile(flags, file, { create: true });
+      const { text: encrypted, changed } = encryptEnvText(text, key.publicKey);
+      if (flags['in-place']) {
+        if (changed) writeTextFile(file, encrypted);
+      } else {
+        process.stdout.write(encrypted);
+      }
+      if (flags.verbose || flags.json) {
+        const plaintext = listPlaintextKeys(text);
+        if (flags['in-place']) {
+          out(
+            flags,
+            { file, changed, keyFile: key.keyFile || keyFile, encryptedKeys: plaintext },
+            changed
+              ? `Encrypted ${plaintext.length} value(s) in ${file}`
+              : `Nothing to encrypt in ${file}`,
+          );
+        } else if (flags.json) {
+          process.stderr.write(
+            `${JSON.stringify({ file, changed, keyFile: key.keyFile || keyFile, encryptedKeys: plaintext })}\n`,
+          );
+        }
+      }
+      return 0;
+    }
+
+    case 'decrypt': {
+      const text = readTextFile(file);
+      const key = keyContext(flags, file);
+      const decrypted = decryptEnvText(text, key.privateKey);
+      if (flags['in-place']) {
+        writeTextFile(file, decrypted);
+        if (flags.verbose || flags.json) {
+          out(flags, { file, keyFile: key.keyFile || keyFile }, `Decrypted ${file}`);
+        }
+      } else {
+        process.stdout.write(decrypted);
+      }
+      return 0;
+    }
+
+    case 'show': {
+      const text = readTextFile(file);
+      const key = keyContext(flags, file);
+      const decrypted = decryptEnvText(text, key.privateKey);
+      const values = parseDotEnv(decrypted);
+      if (flags.json) {
+        out(flags, { file, values });
+      } else {
+        for (const [name, value] of Object.entries(values)) process.stdout.write(`${name}=${value}\n`);
+      }
+      return 0;
+    }
+
+    case 'status': {
+      const text = readTextFile(file);
+      const values = parseDotEnv(text);
+      const keys = Object.entries(values).map(([name, value]) => ({
+        key: name,
+        encrypted: isEncryptedEnvValue(value),
+        empty: value === '',
+      }));
+      const encryptedCount = keys.filter((k) => k.encrypted).length;
+      const plaintext = keys.filter((k) => !k.encrypted && !k.empty).map((k) => k.key);
+      out(
+        flags,
+        {
+          file,
+          keyFile: existsSync(keyFile) ? keyFile : null,
+          encrypted: encryptedCount,
+          plaintext,
+          keys,
+        },
+        [
+          `File:      ${file}`,
+          `Key file:  ${existsSync(keyFile) ? keyFile : '(none)'}`,
+          `Encrypted: ${encryptedCount}`,
+          `Plaintext: ${plaintext.length}${plaintext.length ? ` (${plaintext.join(', ')})` : ''}`,
+        ].join('\n'),
+      );
+      return 0;
+    }
+
+    case 'export-key': {
+      const key = keyContext(flags, file);
+      if (!key.privateKey && !key.publicKey) {
+        throw new AppError(`No env key found (${key.keyFile || keyFile})`, {
+          status: 400,
+          code: 'env_key_missing',
+        });
+      }
+      const value = flags.public ? key.publicKey : key.privateKey;
+      if (!value) {
+        throw new AppError('The public key is not available', { status: 400, code: 'env_key_missing' });
+      }
+      const name = flags.public ? 'PCB_ENV_PUBLIC_KEY' : 'PCB_ENV_PRIVATE_KEY';
+      if (flags.out) {
+        const target = resolve(flags.out);
+        writeFileSync(target, `${name}=${value}\n`, { encoding: 'utf8', mode: 0o600 });
+        try {
+          chmodSync(target, 0o600);
+        } catch {
+          // Windows: best effort.
+        }
+        out(flags, { out: target, key: name, value }, `Exported ${name} to ${target}`);
+      } else {
+        out(flags, { key: name, value }, `${name}=${value}`);
+      }
+      return 0;
+    }
+
+    case 'import-key': {
+      const privateInput =
+        flags['private-key'] || positional[0] || process.env.PCB_ENV_PRIVATE_KEY || '';
+      const publicInput = flags['public-key'] || positional[1] || '';
+      if (!privateInput && !publicInput) {
+        throw new AppError(
+          'import-key needs --private-key <value> (or PCB_ENV_PRIVATE_KEY) or --public-key <value>',
+          { status: 400, code: 'bad_request' },
+        );
+      }
+      const result = writeEnvKeyFile({
+        envFile: file,
+        keyFile: flags['key-file'],
+        privateKey: privateInput || null,
+        publicKey: publicInput || null,
+        force: true,
+      });
+      out(
+        flags,
+        { keyFile: result.path, publicKey: result.publicKey },
+        `Imported key into ${result.path} (public key ${result.publicKey})`,
+      );
+      return 0;
+    }
+
+    case 'export': {
+      const text = readTextFile(file);
+      if (flags.decrypted) {
+        const key = keyContext(flags, file);
+        process.stdout.write(decryptEnvText(text, key.privateKey));
+      } else {
+        process.stdout.write(text);
+      }
+      return 0;
+    }
+
+    case 'watch': {
+      const existing = ensureKeyForFile(flags, file, { create: true });
+      const manager = new EnvManager({
+        path: file,
+        env: process.env,
+        envKey: existing,
+        watch: true,
+        autoEncrypt: true,
+        encryptPlaintext: true,
+        logger: createLogger({ level: flags.verbose ? 'debug' : 'info', format: 'text' }),
+        persistentWatchers: true,
+      });
+      manager.load();
+      manager.onChange(({ applied }) => {
+        if (flags.verbose) process.stderr.write(`Env changed (${applied.length} key(s))\n`);
+      });
+      manager.startWatching();
+      if (!flags.verbose) process.stderr.write(`Watching ${file} for changes... (Ctrl+C to stop)\n`);
+      await new Promise((resolvePromise) => {
+        const stop = () => {
+          manager.close();
+          resolvePromise();
+        };
+        process.once('SIGINT', stop);
+        process.once('SIGTERM', stop);
+        if (process.platform === 'win32') process.once('SIGBREAK', stop);
+      });
+      return 0;
+    }
+
+    default:
+      throw new AppError(`Unknown env command: ${sub}`, { status: 400, code: 'bad_request' });
+  }
+}
+
 async function main() {
   const { command, flags, positional } = parseArgs(process.argv.slice(2));
 
@@ -135,9 +463,22 @@ async function main() {
     return 0;
   }
 
+  // `env` subcommands are file/key operations and must work without pCloud
+  // credentials or even a valid .env.
+  if (command === 'env') {
+    return runEnvCommand({ flags, positional });
+  }
+
   // Load .env before reading configuration. Real environment variables win, so
   // `PCLOUD_AUTH=... node bin/pcloud-backup.js ...` still overrides the file.
-  const dotenv = loadDotEnv({ path: flags.env });
+  // `serve` keeps the manager so it can watch for changes and re-apply them
+  // without a restart.
+  const dotenv = loadDotEnv({
+    path: flags.env,
+    keyFile: flags['key-file'],
+    watch: command === 'serve',
+    encryptPlaintext: command === 'serve',
+  });
   if (dotenv.loaded && flags.verbose) {
     process.stderr.write(`Loaded ${dotenv.keys.length} variable(s) from ${dotenv.path}\n`);
   }
@@ -149,7 +490,8 @@ async function main() {
   const logger = createLogger({ ...config.log, level: flags.verbose ? 'debug' : config.log.level });
 
   if (command === 'serve') {
-    const { server } = createApp({ config, logger });
+    const app = createApp({ config, logger });
+    const { server } = app;
     // Remove plaintext spool copies left behind by a SIGKILL or power loss.
     // Runs before accepting traffic so a restart reclaims the disk.
     const swept = await sweepOrphanedSpools();
@@ -164,13 +506,39 @@ async function main() {
           backupFolder: config.backupFolder,
           encryption: config.encryption.enabled,
           apiHost: config.apiHost,
+          envFile: dotenv.path,
+          envEncryptedKeys: dotenv.encryptedKeys?.length ?? 0,
         });
         resolvePromise();
       });
     });
 
+    // Live reload: when the .env file changes, re-read and decrypt it, then
+    // push the new values into the running client/store/server. A bad edit is
+    // logged and the old configuration stays in effect.
+    if (dotenv.manager) {
+      dotenv.manager.onChange(() => {
+        try {
+          const nextConfig = loadConfig(process.env, { requireCredentials: !needsNoCredentials });
+          app.applyConfig(nextConfig);
+          logger.info('Configuration reloaded from env file', {
+            backupFolder: nextConfig.backupFolder,
+            encryption: nextConfig.encryption.enabled,
+            apiHost: nextConfig.apiHost,
+          });
+        } catch (err) {
+          logger.error('Reloaded env file did not validate; keeping previous configuration', {
+            error: err?.message ?? String(err),
+            code: err?.code,
+          });
+        }
+      });
+      dotenv.manager.startWatching();
+    }
+
     const shutdown = (signal) => {
       logger.info('Shutting down', { signal });
+      dotenv.manager?.close();
       // Stop accepting new connections, but let in-flight transfers finish so
       // an upload is not truncated mid-object (which would also skip the
       // finally that deletes its spooled plaintext copy).

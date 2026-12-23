@@ -314,6 +314,38 @@ export class BackupStore {
   }
 
   /**
+   * Applies a reloaded configuration without discarding cached folder ids.
+   *
+   * When the backup folder, encryption or chunk size changes, cached decrypted
+   * metadata is dropped because it belongs to the previous configuration.
+   */
+  updateConfig({ backupFolder, encryption, chunkSize, metadataConcurrency, folderCacheSize } = {}) {
+    let invalidate = false;
+    if (backupFolder !== undefined && backupFolder !== this.backupFolder) {
+      this.backupFolder = backupFolder;
+      invalidate = true;
+    }
+    if (encryption !== undefined) {
+      const before = this.encryption;
+      this.encryption = encryption;
+      if (
+        before?.enabled !== encryption?.enabled ||
+        before?.key !== encryption?.key ||
+        before?.passphrase !== encryption?.passphrase
+      ) {
+        invalidate = true;
+      }
+    }
+    if (chunkSize !== undefined) this.chunkSize = chunkSize;
+    if (metadataConcurrency !== undefined) this.metadataConcurrency = metadataConcurrency;
+    if (folderCacheSize !== undefined) this._folderCacheSize = folderCacheSize;
+    if (invalidate) {
+      this.cache?.clear?.();
+      this._parentById.clear();
+    }
+  }
+
+  /**
    * Runs `fn` while holding the lock for `key`.
    *
    * A keyed mutex rather than a global one: unrelated backups must upload in

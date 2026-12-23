@@ -2,6 +2,9 @@ node_modules/
 .env
 .env.*
 !.env.example
+# Env encryption key (private key for `enc:v1:` values). Never commit it.
+.env.key
+*.env.key
 # A real operator config: it holds the bridge API token. Only the *.example
 # template is ever tracked.
 /scripts/

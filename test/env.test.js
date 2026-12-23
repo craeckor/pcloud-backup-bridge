@@ -1,0 +1,344 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync, existsSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import {
+  decryptEnvValue,
+  deriveEnvPublicKey,
+  encryptEnvValue,
+  ENV_VALUE_PREFIX,
+  generateEnvKey,
+  isEncryptedEnvValue,
+} from '../src/env/crypto.js';
+import {
+  createEnvKeyFile,
+  decryptEnvText,
+  encryptEnvText,
+  listPlaintextKeys,
+  resolveEnvKey,
+  writeEnvKeyFile,
+} from '../src/env/vault.js';
+import { EnvManager, applyEnvValues } from '../src/env/manager.js';
+import { parseDotEnv, parseEnvDocument, rewriteEnvText } from '../src/env/parse.js';
+import { loadDotEnv } from '../src/config.js';
+
+function tempDir() {
+  return mkdtempSync(join(tmpdir(), 'pcb-env-'));
+}
+
+test('env values encrypt and decrypt with an X25519 key pair', () => {
+  const { publicKey, privateKey } = generateEnvKey();
+  assert.equal(deriveEnvPublicKey(privateKey), publicKey);
+
+  for (const plaintext of ['secret', '', 'line1\nline2', 'ünïcode ✓', 'a'.repeat(4096)]) {
+    const token = encryptEnvValue(plaintext, publicKey);
+    if (plaintext === '') {
+      assert.equal(token, '');
+      continue;
+    }
+    assert.ok(token.startsWith(ENV_VALUE_PREFIX));
+    assert.match(token, /^[\x21-\x7e]+$/, 'token must be printable ASCII');
+    assert.equal(decryptEnvValue(token, privateKey), plaintext);
+  }
+
+  // Fresh ephemeral key per value: same plaintext must not produce the same token.
+  const a = encryptEnvValue('same', publicKey);
+  const b = encryptEnvValue('same', publicKey);
+  assert.notEqual(a, b);
+});
+
+test('env ciphertext is authenticated and rejects the wrong key or tampering', () => {
+  const first = generateEnvKey();
+  const second = generateEnvKey();
+  const token = encryptEnvValue('top secret', first.publicKey);
+
+  assert.throws(() => decryptEnvValue(token, second.privateKey), /could not be decrypted/);
+  // Flip one character in the body; the GCM tag must reject it.
+  const body = token.slice(ENV_VALUE_PREFIX.length);
+  const flipped = `${ENV_VALUE_PREFIX}${body.slice(0, -2)}${body.endsWith('AA') ? 'AB' : 'AA'}`;
+  assert.throws(() => decryptEnvValue(flipped, first.privateKey), /could not be decrypted/);
+  assert.throws(() => decryptEnvValue('not-encrypted', first.privateKey), /not an encrypted/);
+});
+
+test('encryptEnvText converts plaintext values and preserves structure', () => {
+  const { publicKey, privateKey } = generateEnvKey();
+  const input = [
+    '# comment stays',
+    'PCLOUD_AUTH=token-123',
+    'export QUOTED="hello world"   # trailing note',
+    'EMPTY=',
+    'SPACED = padded ',
+    '',
+  ].join('\r\n');
+  const { text, changed } = encryptEnvText(input, publicKey);
+  assert.equal(changed, true);
+  assert.ok(text.startsWith('# comment stays\r\n'));
+  assert.match(text, /export QUOTED="?enc:v1:/);
+  assert.match(text, /EMPTY=\r\n/);
+  assert.match(text, /SPACED = enc:v1:/);
+
+  const encryptedValues = parseDotEnv(text);
+  assert.ok(isEncryptedEnvValue(encryptedValues.PCLOUD_AUTH));
+  assert.equal(encryptedValues.EMPTY, '');
+  assert.equal(decryptEnvValue(encryptedValues.PCLOUD_AUTH, privateKey), 'token-123');
+  assert.equal(decryptEnvValue(encryptedValues.QUOTED, privateKey), 'hello world');
+  assert.equal(decryptEnvValue(encryptedValues.SPACED, privateKey), 'padded');
+
+  // Idempotent: an already-encrypted file is left byte-identical.
+  const again = encryptEnvText(text, publicKey);
+  assert.equal(again.changed, false);
+  assert.equal(again.text, text);
+
+  // Decryption round-trips the original values.
+  const decrypted = decryptEnvText(text, privateKey);
+  assert.deepEqual(parseDotEnv(decrypted), {
+    PCLOUD_AUTH: 'token-123',
+    QUOTED: 'hello world',
+    EMPTY: '',
+    SPACED: 'padded',
+  });
+});
+
+test('listPlaintextKeys reports only plaintext, non-empty entries', () => {
+  const { publicKey } = generateEnvKey();
+  const text = 'A=plain\nB=\nC=enc:v1:abc\n# D=comment\nE="quoted"\n';
+  assert.deepEqual(listPlaintextKeys(text), ['A', 'E']);
+  void publicKey;
+});
+
+test('env key file creation, resolution and import/export round-trip', () => {
+  const dir = tempDir();
+  try {
+    const envFile = join(dir, '.env');
+    writeFileSync(envFile, 'A=1\n');
+    const created = createEnvKeyFile({ envFile });
+    assert.equal(created.path, join(dir, '.env.key'));
+    assert.equal(created.publicKey, deriveEnvPublicKey(created.privateKey));
+    const keyMode = readFileSync(created.path, 'utf8');
+    assert.match(keyMode, /PCB_ENV_PRIVATE_KEY=/);
+
+    const resolved = resolveEnvKey({ envFile, env: {} });
+    assert.equal(resolved.privateKey, created.privateKey);
+    assert.equal(resolved.publicKey, created.publicKey);
+    assert.equal(resolved.keyFile, created.path);
+
+    // Refuses to overwrite without force.
+    assert.throws(() => createEnvKeyFile({ envFile }), /already exists/);
+
+    // Explicit env values win over the file.
+    const other = generateEnvKey();
+    const fromEnv = resolveEnvKey({
+      envFile,
+      env: { PCB_ENV_PRIVATE_KEY: other.privateKey },
+    });
+    assert.equal(fromEnv.privateKey, other.privateKey);
+    assert.equal(fromEnv.publicKey, other.publicKey);
+
+    // Imported key pair is validated and written.
+    const imported = writeEnvKeyFile({
+      envFile,
+      keyFile: join(dir, 'imported.key'),
+      privateKey: other.privateKey,
+    });
+    assert.equal(imported.publicKey, other.publicKey);
+    assert.equal(resolveEnvKey({ envFile, env: {}, keyFile: imported.path }).privateKey, other.privateKey);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('a mismatched private/public key pair is rejected', () => {
+  const dir = tempDir();
+  try {
+    const envFile = join(dir, '.env');
+    writeFileSync(envFile, 'A=1\n');
+    const first = generateEnvKey();
+    const second = generateEnvKey();
+    writeFileSync(
+      join(dir, '.env.key'),
+      `PCB_ENV_PUBLIC_KEY=${second.publicKey}\nPCB_ENV_PRIVATE_KEY=${first.privateKey}\n`,
+    );
+    assert.throws(() => resolveEnvKey({ envFile, env: {} }), /does not match/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('loadDotEnv decrypts encrypted values from a file', () => {
+  const dir = tempDir();
+  const env = {};
+  const prevCwd = process.cwd();
+  try {
+    const keys = generateEnvKey();
+    const envFile = join(dir, '.env');
+    writeFileSync(envFile, `PCLOUD_AUTH=${encryptEnvValue('token-xyz', keys.publicKey)}\n`);
+    writeFileSync(join(dir, '.env.key'), `PCB_ENV_PRIVATE_KEY=${keys.privateKey}\n`);
+
+    process.chdir(dir);
+    const result = loadDotEnv({ path: envFile, env });
+    assert.equal(result.loaded, true);
+    assert.deepEqual(result.encryptedKeys, ['PCLOUD_AUTH']);
+    assert.equal(env.PCLOUD_AUTH, 'token-xyz');
+  } finally {
+    process.chdir(prevCwd);
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('an encrypted value with no key is a configuration error, not a raw ciphertext export', () => {
+  const dir = tempDir();
+  const env = {};
+  const prevCwd = process.cwd();
+  try {
+    const keys = generateEnvKey();
+    const envFile = join(dir, '.env');
+    writeFileSync(envFile, `PCLOUD_AUTH=${encryptEnvValue('token-xyz', keys.publicKey)}\n`);
+    process.chdir(dir);
+    assert.throws(() => loadDotEnv({ path: envFile, env }), /no env key is available/);
+    assert.equal(env.PCLOUD_AUTH, undefined);
+  } finally {
+    process.chdir(prevCwd);
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('applyEnvValues layers files while real env vars always win', () => {
+  const env = { REAL: 'from-sh', EMPTY: '' };
+  const managed = new Set();
+  const fixed = new Set(['REAL']);
+  const merged = new Map([
+    ['REAL', 'from-file'],
+    ['EMPTY', 'filled'],
+    ['FILE_ONLY', 'yes'],
+  ]);
+  const first = applyEnvValues(merged, { env, managed, fixed });
+  assert.equal(env.REAL, 'from-sh');
+  assert.equal(env.EMPTY, 'filled');
+  assert.equal(env.FILE_ONLY, 'yes');
+  assert.deepEqual(first.applied.sort(), ['EMPTY', 'FILE_ONLY']);
+
+  // Changing the file updates a managed value...
+  applyEnvValues(new Map([['FILE_ONLY', 'changed']]), { env, managed, fixed });
+  assert.equal(env.FILE_ONLY, 'changed');
+  assert.equal(env.EMPTY, undefined, 'a key removed from the file is unset');
+});
+
+test('EnvManager encrypts plaintext values on load and on reload', async () => {
+  const dir = tempDir();
+  try {
+    const file = join(dir, '.env');
+    writeFileSync(file, 'A=one\nB=two\nEMPTY=\n');
+    const keys = createEnvKeyFile({ envFile: file });
+    const env = {};
+    const manager = new EnvManager({
+      path: file,
+      env,
+      watch: true,
+      autoEncrypt: true,
+      encryptPlaintext: true,
+      debounceMs: 20,
+    });
+    const loaded = manager.load();
+    assert.ok(loaded.keys.includes('A'));
+    assert.equal(env.A, 'one');
+    assert.equal(env.EMPTY, '');
+    const text = readFileSync(file, 'utf8');
+    assert.match(text, /A=enc:v1:/);
+    assert.match(text, /B=enc:v1:/);
+    assert.match(text, /EMPTY=\n/);
+    assert.equal(decryptEnvValue(parseDotEnv(text).A, keys.privateKey), 'one');
+
+    // A manual plaintext overwrite is encrypted in place and applied.
+    writeFileSync(file, 'A=changed\nEMPTY=\n');
+    const reloaded = manager.reload();
+    assert.equal(env.A, 'changed');
+    assert.equal(env.B, undefined, 'removed key must be unset');
+    assert.match(readFileSync(file, 'utf8'), /A=enc:v1:/);
+    assert.ok(reloaded.changed);
+
+    // setValue encrypts and the next reload sees it.
+    await manager.setValue('NEW_KEY', 'value with spaces');
+    const afterSet = manager.reload();
+    assert.equal(env.NEW_KEY, 'value with spaces');
+    assert.ok(afterSet.applied.includes('NEW_KEY'));
+    assert.ok(isEncryptedEnvValue(parseDotEnv(readFileSync(file, 'utf8')).NEW_KEY));
+
+    manager.close();
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('EnvManager reloads and invokes listeners when the watched file changes', async () => {
+  const dir = tempDir();
+  const prevCwd = process.cwd();
+  try {
+    const file = join(dir, '.env');
+    writeFileSync(file, 'PCLOUD_AUTH=first\n');
+    createEnvKeyFile({ envFile: file });
+    const env = {};
+    const manager = new EnvManager({
+      path: file,
+      env,
+      watch: true,
+      autoEncrypt: true,
+      encryptPlaintext: true,
+      debounceMs: 25,
+    });
+    manager.load();
+    const changes = [];
+    manager.onChange((payload) => changes.push(payload));
+    manager.startWatching();
+
+    // Write an encrypted value for a rotated credential, exactly like a user
+    // editing the file by hand (with the encryptor's output).
+    const keyText = readFileSync(join(dir, '.env.key'), 'utf8');
+    const privateKey = keyText.match(/PCB_ENV_PRIVATE_KEY=(\S+)/)[1];
+    const publicKey = deriveEnvPublicKey(privateKey);
+    writeFileSync(file, `PCLOUD_AUTH=${encryptEnvValue('second', publicKey)}\n`);
+    await new Promise((resolve) => setTimeout(resolve, 500));
+    assert.equal(env.PCLOUD_AUTH, 'second');
+    assert.ok(changes.length >= 1, 'listener must fire on a file change');
+
+    manager.close();
+    void prevCwd;
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('parsed documents keep comments, export prefixes and spacing on rewrite', () => {
+  const doc = parseEnvDocument('# top\n  export FOO="bar" # note\n\n');
+  assert.equal(doc.eol, '\n');
+  assert.equal(doc.trailingNewline, true);
+  const foo = doc.lines.find((l) => l.kind === 'assignment');
+  assert.equal(foo.exportPrefix.trim(), 'export');
+  assert.equal(foo.key, 'FOO');
+  assert.equal(foo.value, 'bar');
+  assert.equal(foo.suffix, ' # note');
+
+  const { text } = rewriteEnvText('# top\n  export FOO="bar" # note\n', (line) =>
+    line.key === 'FOO' ? 'new' : null,
+  );
+  assert.equal(text, '# top\n  export FOO=new # note\n');
+});
+
+test('encrypted values survive an .env file written by the CLI encryptor', () => {
+  const dir = tempDir();
+  try {
+    const file = join(dir, '.env');
+    const { publicKey, privateKey } = generateEnvKey();
+    writeFileSync(file, 'PCLOUD_TFA_SECRET=JBSWY3DPEHPK3PXP\nBRIDGE_API_TOKEN=tok\n');
+    const { text } = encryptEnvText(readFileSync(file, 'utf8'), publicKey);
+    writeFileSync(file, text);
+    assert.ok(existsSync(file));
+    const decrypted = decryptEnvText(readFileSync(file, 'utf8'), privateKey);
+    assert.deepEqual(parseDotEnv(decrypted), {
+      PCLOUD_TFA_SECRET: 'JBSWY3DPEHPK3PXP',
+      BRIDGE_API_TOKEN: 'tok',
+    });
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

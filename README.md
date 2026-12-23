@@ -60,6 +60,42 @@ values (double quotes understand `\n`, `\r`, `\t`, `\\`).
 > `/opt/pcloud-backup/.env` will not be found. Either `cd` into the project
 > first, or pass `--env /opt/pcloud-backup/.env`.
 
+### Encrypted `.env` values
+
+The `.env` file holds every credential, so it can itself be encrypted
+(dotenvx-style, no dependency). Values are encrypted individually and look like
+`PCLOUD_AUTH=enc:v1:…` — printable ASCII, readable in any editor, but useless
+without the key. The scheme is X25519 + HKDF-SHA256 + AES-256-GCM with a fresh
+ephemeral key and random nonce per value.
+
+```bash
+pcloud-backup env keygen                # creates .env.key (private + public key)
+pcloud-backup env encrypt --in-place    # encrypts every plaintext value in .env
+pcloud-backup env status                # which values are encrypted, which are not
+pcloud-backup env show                  # print decrypted KEY=value pairs
+pcloud-backup env decrypt               # print a decrypted copy to stdout
+pcloud-backup env export-key --out key.txt        # export the private key (back it up!)
+pcloud-backup env export-key --public             # only the public key
+pcloud-backup env import-key --private-key '...'  # install a key on another machine
+pcloud-backup env export --decrypted              # print the decrypted env file
+```
+
+- The **private key** lives in `.env.key` next to the `.env` (or in
+  `PCB_ENV_PRIVATE_KEY`, or at `PCB_ENV_KEY_FILE`, or in `--key-file`). Keep it
+  out of git — it is already ignored — and back it up separately. Without it the
+  encrypted values cannot be recovered.
+- On startup, values are decrypted automatically; **encrypted values in the real
+  environment** (e.g. Docker `env_file:`) are decrypted too.
+- `serve` **watches** the env file and converts plaintext entries to encrypted
+  ones automatically, both on startup and when the file changes, as long as a
+  key is available (from `env keygen`, `PCB_ENV_PRIVATE_KEY` or `--key-file`).
+  With no key configured the file is left untouched and a warning is logged.
+  An edited value takes effect immediately without a restart. Invalid edits are
+  logged and the previous configuration stays active.
+- Real environment variables still win over the file, at startup and on reload.
+- `pcloud-backup env watch` watches a file without running the bridge; `serve`
+  does this automatically.
+
 ---
 
 ## Getting a pCloud token
@@ -321,6 +357,8 @@ full list.
 | Variable | Default | Purpose |
 | --- | --- | --- |
 | `PCLOUD_AUTH` | — | Bearer token (recommended) |
+| `PCB_ENV_PRIVATE_KEY` / `PCB_ENV_PUBLIC_KEY` | — | Key pair for decrypting/encrypting `enc:v1:` env values (otherwise `.env.key`) |
+| `PCB_ENV_KEY_FILE` | `.env.key` | Path to the env encryption key file |
 | `PCLOUD_USERNAME` / `PCLOUD_PASSWORD` | — | Alternative login |
 | `PCLOUD_TFA_SECRET` | — | TOTP secret (base32 or `otpauth://` URI) for 2FA accounts |
 | `PCLOUD_LOCATION` | `us` | `us` or `eu` |
@@ -728,6 +766,13 @@ node bin/pcloud-backup.js keygen
 node bin/pcloud-backup.js login          # local listener (workstation)
 node bin/pcloud-backup.js login-manual   # no listener (remote server)
 node bin/pcloud-backup.js token
+
+# Encrypted .env values
+node bin/pcloud-backup.js env keygen
+node bin/pcloud-backup.js env encrypt --in-place
+node bin/pcloud-backup.js env decrypt --in-place
+node bin/pcloud-backup.js env status
+node bin/pcloud-backup.js env export-key --out key.txt
 ```
 
 ### Progress
@@ -914,6 +959,9 @@ download both complete under that cap.
   is sent; that spool is swept on start-up and points at a disk-backed volume in
   the shipped compose file.
 - `PCLOUD_ENCRYPTION_KEY` and `BRIDGE_API_TOKEN` are never logged.
+- `.env` can be stored encrypted (`enc:v1:` values). The key (`.env.key`) is a
+  separate secret: keep it out of the same backup or repository. `env show` and
+  `env decrypt` print plaintext to stdout by design — run them interactively.
 
 ---
 

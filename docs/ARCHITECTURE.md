@@ -214,6 +214,24 @@ bridge would expose every backup.
 timer, so a running bridge keeps its own token alive. Renewal is a manual
 `pcloud-backup login`. See `pcloud-backup token`.
 
+### Configuration and encrypted `.env`
+
+`EnvManager` (`src/env/manager.js`) owns dotenv state during `serve`. Values in
+`.env` (and encrypted values already present in the process environment) are
+decrypted with the X25519 private key from `PCB_ENV_PRIVATE_KEY`, `--key-file`,
+`PCB_ENV_KEY_FILE`, or `.env.key` next to the env file.
+
+- `enc:v1:` values are X25519 ECIES + HKDF-SHA256 + AES-256-GCM, fresh ephemeral
+  key and nonce per value, ASCII-only token.
+- `serve` watches the env file. On change it re-reads, decrypts, re-encrypts any
+  plaintext value written into an encrypted file (in place), re-applies the
+  values, and calls `createApp().applyConfig(loadConfig(process.env))`.
+- `PCloudClient.updateConfig` drops a cached token/login when credential
+  material changed; `BackupStore.updateConfig` drops cached decrypted headers
+  when the encryption key or backup folder changed; `createAuth` reads
+  `BRIDGE_API_TOKEN` per request.
+- An invalid edit is logged and the previous configuration stays in effect.
+
 ---
 
 ## Retention model

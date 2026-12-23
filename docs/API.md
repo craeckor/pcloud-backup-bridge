@@ -17,6 +17,7 @@ All paths are relative to the repository root. Everything is ES modules.
 - [src/http/router.js](#srchttprouterjs)
 - [src/http/respond.js](#srchttprespondjs)
 - [src/http/auth.js](#srchttpauthjs)
+- [src/env/*](#srcenv)
 - [src/util/*](#srcutil)
 - [bin/pcloud-backup.js](#binpcloud-backupjs)
 
@@ -522,7 +523,42 @@ Query parsing. `queryBool` accepts `1/true/yes/on`.
 
 Constant-time bearer check using `timingSafeEqual` on equal-length padded
 buffers. Accepts `Authorization: Bearer <t>` or `X-API-Token: <t>`. Throws
-`unauthorized` (401).
+`unauthorized` (401). `token` may be a getter; the bridge re-reads it so a
+rotated `BRIDGE_API_TOKEN` takes effect without a restart.
+
+---
+
+## src/env/
+
+- **`src/env/crypto.js`** — `generateEnvKey()` → `{ privateKey, publicKey }`
+  (X25519, base64url); `encryptEnvValue(plain, publicKey)` → `enc:v1:<b64url>`;
+  `decryptEnvValue(token, privateKey)`; `deriveEnvPublicKey(privateKey)`;
+  `isEncryptedEnvValue(value)`; `normaliseEnvPrivateKey/PublicKey`.
+  Scheme is X25519 ECIES + HKDF-SHA256 + AES-256-GCM with a fresh ephemeral key
+  and random nonce per value; the payload is `ephemeralPublic(32) ‖ nonce(12) ‖
+  tag(16) ‖ ciphertext`, versioned by the `enc:v1:` prefix.
+- **`src/env/parse.js`** — `parseDotEnv(text)` (unchanged contract),
+  `parseEnvDocument(text)` / `serializeEnvDocument(doc)` / `rewriteEnvText(text,
+  transform)` (line-preserving rewrite of assignment values), `parseEnvValue`,
+  `formatEnvValue`.
+- **`src/env/vault.js`** — key resolution and file conversion:
+  `resolveEnvKey({ envFile, env, keyFile })` (env vars → `--key-file` →
+  `PCB_ENV_KEY_FILE` → `.env.key`), `createEnvKeyFile`, `readEnvKeyFile`,
+  `writeEnvKeyFile`, `encryptEnvText`, `decryptEnvText`, `decryptEnvValues`,
+  `listPlaintextKeys`, `hasEncryptedValues`. `PCB_ENV_*` key variables are never
+  encrypted. A mismatched key pair throws `env_key_mismatch`.
+- **`src/env/manager.js`** — `EnvManager({ path, env, watch, autoEncrypt,
+  encryptPlaintext, keyFile, logger })`: `load()`, `reload()`, `onChange(fn)`,
+  `startWatching()`, `setValue(key, value)`, `close()`. `applyEnvValues(merged,
+  { env, managed, fixed })` implements the layering rules: real env vars win;
+  managed values update on reload; keys removed from the file are unset.
+  Encrypted values in the process environment are decrypted before the snapshot.
+  Plaintext values are re-encrypted in place only when the file already contains
+  encrypted values (or `encryptPlaintext` is set, as `serve`/`env watch` do) and
+  both halves of the key are available, so a public-key-only setup never makes
+  a file unreadable.
+  Errors: `env_key_missing`, `env_key_invalid`, `env_key_mismatch`,
+  `env_value_invalid`, `env_decrypt_failed`.
 
 ---
 
@@ -567,6 +603,21 @@ trailing dots/spaces per segment and collapses `//`.
 `trimTrailingEquals`: O(n) reverse scans used instead of anchored `/+$`-style
 regexes, which backtrack quadratically on long unmatched inputs.
 
+---
+
+## Runtime configuration reload
+
+`createApp()` now returns `applyConfig(nextConfig)`. `serve` installs an
+`EnvManager` change listener that calls `loadConfig(process.env)`, then
+`applyConfig()`; that pushes the new values into `PCloudClient.updateConfig`,
+`BackupStore.updateConfig`, `HealthMonitor.updateConfig`, `Logger.updateConfig`,
+and the auth getter (`BRIDGE_API_TOKEN` is read per request). A reload that
+fails validation is logged and the previous configuration stays active.
+
+`BackupStore.updateConfig` drops the metadata cache and parent-folder map when
+the backup folder or encryption key changes, so cached headers from the previous
+key are not reused.
+
 ### `src/util/log.js`
 
 `createLogger({ level, format, stream? })` — `text` or `json` lines, with
@@ -579,10 +630,15 @@ regexes, which backtrack quadratically on long unmatched inputs.
 Not importable — it is a script. Documented here so agents know what exists.
 
 Commands: `serve`, `info`, `check`, `list`, `upload`, `download`, `delete`,
-`verify`, `revisions`, `retention`, `keygen`, `login`, `login-manual`, `token`,
-`help`.
+`verify`, `revisions`, `retention`, `keygen`, `login`, `login-manual`,
+`login-password`, `token`, `env <subcommand>`, `help`.
 
-Global flags: `--json`, `--env <path>`, `--no-progress`, `--verbose`.
+`env` subcommands: `keygen`, `encrypt [--in-place]`, `decrypt [--in-place]`,
+`show`, `status`, `export-key [--out PATH] [--public]`, `import-key`,
+`export [--decrypted]`, `watch`.
+
+Global flags: `--json`, `--env <path>`, `--key-file <path>`, `--no-progress`,
+`--verbose`.
 
 **Order of operations in `main()`** matters:
 
