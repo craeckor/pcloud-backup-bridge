@@ -329,7 +329,7 @@ test('a quoted value with an attached comment is rewritten safely', () => {
   const source = 'B="q v"#note\n';
   const { text } = encryptEnvText(source, publicKey);
   assert.match(text, /^B=enc:v1:[A-Za-z0-9_-]+ #note\n$/);
-  assert.equal(decryptEnvText(text, privateKey), 'B="q v" #note\n'.replace('B=', 'B='));
+  assert.equal(decryptEnvText(text, privateKey), 'B="q v" #note\n');
   assert.equal(parseDotEnv(text).B.startsWith(ENV_VALUE_PREFIX), true);
 });
 
