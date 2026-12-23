@@ -8,6 +8,7 @@ import { once } from 'node:events';
 import { badRequest, conflict, notFound, payloadTooLarge, upstreamError } from '../util/errors.js';
 import { redact } from '../util/health.js';
 import { normaliseName } from '../util/bytes.js';
+import { trimTrailingSlashes } from '../util/text.js';
 import {
   decryptStream,
   encryptStream,
@@ -409,7 +410,7 @@ export class BackupStore {
 
   /** Resolves a pCloud path to a folderid, creating missing segments. */
   async ensureFolder(path, { retried = false } = {}) {
-    const clean = path.replace(/\/+$/, '') || '/';
+    const clean = trimTrailingSlashes(path) || '/';
     if (clean === '/') return 0;
     const cached = this._lookupFolder(clean);
     if (cached !== undefined) return cached;
@@ -449,7 +450,7 @@ export class BackupStore {
   async _findFolderByPath(relPath) {
     const segments = String(relPath || '').split('/').filter(Boolean);
     let parentId = await this.rootFolderId();
-    let current = this.backupFolder.replace(/\/+$/, '') || '/';
+    let current = trimTrailingSlashes(this.backupFolder) || '/';
     for (const segment of segments) {
       current = current === '/' ? `/${segment}` : `${current}/${segment}`;
       const known = this._lookupFolder(current);
@@ -497,7 +498,7 @@ export class BackupStore {
    * @param {boolean} [options.withMetadata] decrypt container headers
    */
   async list({ prefix = '', recursive = true, withMetadata = true } = {}) {
-    const cleanPrefix = prefix ? prefix.replace(/\/+$/, '') : '';
+    const cleanPrefix = prefix ? trimTrailingSlashes(prefix) : '';
     let rootId = await this.rootFolderId();
     let listRootRel = '';
     let listRecursive = recursive;

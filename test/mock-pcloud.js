@@ -401,9 +401,11 @@ export class MockPCloud {
     const body = Buffer.concat(chunks);
 
     const contentType = req.headers['content-type'] || '';
-    const boundaryMatch = /boundary=(.+)$/.exec(contentType);
-    if (!boundaryMatch) return this._json(res, 200, { result: 1001, error: 'No boundary' });
-    const boundary = boundaryMatch[1];
+    // Linear scan for `boundary=`: a greedy `boundary=(.+)$` regex backtracks
+    // quadratically on a long repeated value (CodeQL js/polynomial-redos).
+    const boundaryAt = contentType.indexOf('boundary=');
+    const boundary = boundaryAt === -1 ? '' : contentType.slice(boundaryAt + 'boundary='.length);
+    if (!boundary) return this._json(res, 200, { result: 1001, error: 'No boundary' });
 
     const parts = splitMultipart(body, boundary);
     const fields = {};

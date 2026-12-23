@@ -1,5 +1,6 @@
 import { createHmac } from 'node:crypto';
 import { AppError } from '../util/errors.js';
+import { trimTrailingEquals } from '../util/text.js';
 
 /**
  * RFC 6238 TOTP (HMAC-SHA1, 6 digits, 30 s) for pCloud's two-factor login.
@@ -18,10 +19,7 @@ const BASE32_ALPHABET = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ234567';
 
 /** Decodes RFC 4648 base32 (padding optional) into bytes. */
 export function decodeBase32(input) {
-  const clean = String(input ?? '')
-    .replace(/[\s-]/g, '')
-    .replace(/=+$/, '')
-    .toUpperCase();
+  const clean = trimTrailingEquals(String(input ?? '').replace(/[\s-]/g, '')).toUpperCase();
   if (!clean) throw new AppError('Empty TOTP secret', { status: 400, code: 'bad_request' });
   const bytes = [];
   let buffer = 0;

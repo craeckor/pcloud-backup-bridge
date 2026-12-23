@@ -520,8 +520,9 @@ Query parsing. `queryBool` accepts `1/true/yes/on`.
 
 ### `createAuth({ token, logger }) → (req) => void`
 
-Constant-time bearer check against a SHA-256 digest. Accepts
-`Authorization: Bearer <t>` or `X-API-Token: <t>`. Throws `unauthorized` (401).
+Constant-time bearer check using `timingSafeEqual` on equal-length padded
+buffers. Accepts `Authorization: Bearer <t>` or `X-API-Token: <t>`. Throws
+`unauthorized` (401).
 
 ---
 
@@ -559,8 +560,12 @@ TTY-only, throttled (200 ms default), redraws one line on stderr and clears it i
 ### `src/util/bytes.js`
 
 `formatBytes(n)` → `1.50 MiB`. `normaliseName(name)` → rejects `..` segments, NUL
-bytes, empty names and names over 900 bytes; strips leading slashes and collapses
-`//`.
+bytes, empty names and names over 900 bytes; strips leading slashes, trims
+trailing dots/spaces per segment and collapses `//`.
+
+`src/util/text.js` — `trimTrailingSlashes`, `trimTrailingDotsAndSpaces`,
+`trimTrailingEquals`: O(n) reverse scans used instead of anchored `/+$`-style
+regexes, which backtrack quadratically on long unmatched inputs.
 
 ### `src/util/log.js`
 

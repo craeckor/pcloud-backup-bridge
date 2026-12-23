@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto';
 import { hostname } from 'node:os';
 import { AppError, fromPCloud, upstreamError } from '../util/errors.js';
 import { redact } from '../util/health.js';
+import { trimTrailingSlashes } from '../util/text.js';
 import { totpFromConfig } from './totp.js';
 
 const DEVICE_NAME = 'pcloud-backup-bridge';
@@ -68,7 +69,7 @@ export class PCloudClient {
     // apiHost may carry an explicit scheme (http:// for local proxies and tests).
     const schemeMatch = /^(https?):\/\//i.exec(apiHost);
     this.scheme = schemeMatch ? schemeMatch[1].toLowerCase() : 'https';
-    this.apiHost = apiHost.replace(/^https?:\/\//i, '').replace(/\/+$/, '');
+    this.apiHost = trimTrailingSlashes(apiHost.replace(/^https?:\/\//i, ''));
     this.auth = auth || '';
     this.username = username || '';
     this.password = password || '';

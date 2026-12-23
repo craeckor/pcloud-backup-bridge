@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { parseRedirectInput, authorizeUrl, normaliseApiHost } from '../src/pcloud/oauth.js';
+import { trimTrailingSlashes } from '../src/util/text.js';
 
 test('parseRedirectInput accepts a full redirect URL', () => {
   const r = parseRedirectInput(
@@ -103,7 +104,7 @@ test('a host the operator configured is not subject to the redirect allowlist', 
   // PCLOUD_API_HOST (a proxy, or a data-centre host pCloud added later) is
   // trusted and must still reach exchangeCode, or the documented override does
   // nothing. exchangeCode strips a scheme so both forms work.
-  const strip = (h) => String(h || 'api.pcloud.com').replace(/^https?:\/\//i, '').replace(/\/+$/, '');
+  const strip = (h) => trimTrailingSlashes(String(h || 'api.pcloud.com').replace(/^https?:\/\//i, ''));
   assert.equal(strip('https://api-ams1.pcloud.com'), 'api-ams1.pcloud.com');
   assert.equal(strip('http://127.0.0.1:8080'), '127.0.0.1:8080');
   assert.equal(strip('eapi.pcloud.com'), 'eapi.pcloud.com');

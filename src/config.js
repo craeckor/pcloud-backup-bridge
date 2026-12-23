@@ -1,6 +1,7 @@
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { AppError } from './util/errors.js';
+import { trimTrailingSlashes } from './util/text.js';
 import { totpFromConfig } from './pcloud/totp.js';
 
 const LOCATION_HOSTS = {
@@ -174,7 +175,7 @@ function normaliseFolder(folder) {
   // listing and retention operate on the whole account.
   if (!out) return '/Backups';
   if (!out.startsWith('/')) out = `/${out}`;
-  out = out.replace(/\/+$/, '');
+  out = trimTrailingSlashes(out);
   return out === '' ? '/' : out;
 }
 
@@ -197,7 +198,7 @@ export function loadConfig(env = process.env, { requireCredentials = true } = {}
   // Preserve an explicit scheme (http:// is useful for local proxies and tests).
   const schemeMatch = /^(https?):\/\//i.exec(apiHost);
   const scheme = schemeMatch ? schemeMatch[1].toLowerCase() : 'https';
-  apiHost = apiHost.replace(/^https?:\/\//i, '').replace(/\/+$/, '');
+  apiHost = trimTrailingSlashes(apiHost.replace(/^https?:\/\//i, ''));
   if (!apiHost || /\s/.test(apiHost)) {
     throw new AppError('PCLOUD_API_HOST must be a hostname (without spaces)', {
       status: 500,

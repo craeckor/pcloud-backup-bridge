@@ -1,4 +1,4 @@
-import { createHash, timingSafeEqual } from 'node:crypto';
+import { timingSafeEqual } from 'node:crypto';
 import { unauthorized } from '../util/errors.js';
 
 /**
@@ -10,12 +10,23 @@ import { unauthorized } from '../util/errors.js';
  */
 export function createAuth({ token, logger }) {
   const expected = Buffer.from(token, 'utf8');
-  const expectedHash = createHash('sha256').update(expected).digest();
+  // timingSafeEqual throws unless both buffers have the same length. Padding
+  // both sides to one fixed span keeps the comparison free of an early return
+  // that would reveal whether the length matched. The token is compared, never
+  // stored or derived into a password digest, so a hash would add nothing —
+  // and CodeQL js/insufficient-password-hash flags any non-password hash (even
+  // an HMAC) whose input is a secret token.
+  const compareLength = Math.max(expected.length, 512);
+  const expectedPadded = Buffer.alloc(compareLength);
+  expected.copy(expectedPadded);
 
   const matches = (candidate) => {
     if (typeof candidate !== 'string' || candidate.length === 0) return false;
-    const actual = createHash('sha256').update(Buffer.from(candidate, 'utf8')).digest();
-    return timingSafeEqual(actual, expectedHash);
+    const actual = Buffer.from(candidate, 'utf8');
+    if (actual.length > compareLength) return false;
+    const actualPadded = Buffer.alloc(compareLength);
+    actual.copy(actualPadded);
+    return timingSafeEqual(actualPadded, expectedPadded);
   };
 
   return function authenticate(req) {

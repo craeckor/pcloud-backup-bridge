@@ -204,9 +204,10 @@ calls do not each log in) and records the correct query parameter for the token
 type. `/login` returns a session token, which is why the parameter is per
 instance rather than a constant.
 
-The bridge token is checked in constant time against a SHA-256 digest, accepting
-either `Authorization: Bearer <t>` or `X-API-Token: <t>`. `serve` refuses to
-start without it — an unauthenticated bridge would expose every backup.
+The bridge token is compared in constant time with `timingSafeEqual` on
+equal-length padded buffers, accepting either `Authorization: Bearer <t>` or
+`X-API-Token: <t>`. `serve` refuses to start without it — an unauthenticated
+bridge would expose every backup.
 
 **pCloud has no refresh tokens.** The token simply expires (365 days default,
 730 max) or dies after 31 days unused. Every API call resets the inactivity

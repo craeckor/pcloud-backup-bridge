@@ -1,6 +1,7 @@
 import { createServer } from 'node:http';
 import { randomBytes } from 'node:crypto';
 import { AppError, upstreamError } from '../util/errors.js';
+import { trimTrailingSlashes } from '../util/text.js';
 
 /**
  * OAuth 2.0 helpers for pCloud.
@@ -194,7 +195,7 @@ export function normaliseApiHost(hostname) {
  * boundary this function must not make assumptions about.
  */
 export async function exchangeCode({ clientId, clientSecret, code, apiHost = 'api.pcloud.com' }) {
-  const host = String(apiHost || 'api.pcloud.com').replace(/^https?:\/\//i, '').replace(/\/+$/, '');
+  const host = trimTrailingSlashes(String(apiHost || 'api.pcloud.com').replace(/^https?:\/\//i, ''));
   const url = new URL(`https://${host}/oauth2_token`);
   url.searchParams.set('client_id', clientId);
   url.searchParams.set('client_secret', clientSecret);

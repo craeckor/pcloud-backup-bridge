@@ -1,4 +1,5 @@
 import { badRequest } from './errors.js';
+import { trimTrailingDotsAndSpaces } from './text.js';
 
 export function formatBytes(n) {
   // A missing pCloud quota field, or an undefined size on an entry, would
@@ -43,7 +44,7 @@ export function normaliseName(name) {
     if (rawPart === '..') throw badRequest('Backup name must not contain ".." segments');
     // Windows silently drops a trailing dot or space, so "x." and "x " become
     // "x" on restore — a different file than the one that was backed up.
-    const part = rawPart.replace(/[. ]+$/, '');
+    const part = trimTrailingDotsAndSpaces(rawPart);
     if (part === '..') throw badRequest('Backup name must not contain ".." segments');
     if (part === '' || part === '.') continue;
     if (WINDOWS_RESERVED.test(part)) {

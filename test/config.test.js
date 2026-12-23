@@ -137,6 +137,16 @@ test('normaliseName rejects names that break on Windows or forge log lines', () 
   assert.throws(() => normaliseName('x'.repeat(256)), /segment is too long/);
 });
 
+test('name and config trimming stays linear on long unmatched runs', () => {
+  // Anchored `[. ]+$` / `/+$` regexes backtracked quadratically on a long run
+  // that does not reach the end (CodeQL js/polynomial-redos). With the regex
+  // forms these inputs take minutes; the linear scans finish immediately.
+  const slowDots = 'x' + '. '.repeat(100_000) + 'y';
+  assert.throws(() => normaliseName(`dir/${slowDots}`), /too long/);
+  const slowSlashes = '/'.repeat(100_000) + 'x';
+  assert.equal(loadConfig({ ...baseEnv, PCLOUD_BACKUP_FOLDER: slowSlashes }).backupFolder, slowSlashes);
+});
+
 test('config rejects values that would exhaust memory', () => {
   const base = {
     PCLOUD_AUTH: 't',

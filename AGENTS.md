@@ -84,6 +84,7 @@ src/util/errors.js           AppError + pCloud result-code mapping
 src/util/health.js           HealthMonitor feeding /health
 src/util/progress.js         TTY progress line for upload/download
 src/util/bytes.js            formatBytes, normaliseName
+src/util/text.js             O(n) trailing-trim helpers (no backtracking regexes)
 src/util/log.js              tiny structured logger
 test/                        node:test suites + mock-pcloud.js
 test/integration/            real-pCloud round trip (opt-in, skipped by default)
