@@ -8,7 +8,61 @@
  * convert a file in place without destroying an operator's annotations.
  */
 
-const ASSIGNMENT = /^(\s*)(export\s+)?([A-Za-z_][A-Za-z0-9_]*)(\s*)=(\s*)(.*)$/;
+const isWhitespace = (ch) => /\s/.test(ch);
+const isKeyStart = (ch) => (ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z') || ch === '_';
+const isKeyChar = (ch) => isKeyStart(ch) || (ch >= '0' && ch <= '9');
+
+/**
+ * Parses `  export KEY = value` without a regex.
+ *
+ * The equivalent regex (`^(\s*)(export\s+)?([A-Za-z_][A-Za-z0-9_]*)(\s*)=(\s*)(.*)$`)
+ * has nested whitespace quantifiers and backtracks polynomially on a long run
+ * of spaces (CodeQL js/polynomial-redos). Env files come from disk, but a
+ * line is still external input once the CLI reads a file it did not write.
+ *
+ * Returns `{ lead, exportPrefix, key, beforeEq, afterEq, rest }` or null.
+ */
+function parseAssignment(raw) {
+  let i = 0;
+  const leadStart = i;
+  while (i < raw.length && isWhitespace(raw[i])) i += 1;
+  const lead = raw.slice(leadStart, i);
+
+  let exportPrefix = '';
+  if (raw.startsWith('export', i)) {
+    let j = i + 'export'.length;
+    let sawSpace = false;
+    while (j < raw.length && isWhitespace(raw[j])) {
+      sawSpace = true;
+      j += 1;
+    }
+    // Only treat `export ` as a prefix when a key follows. Otherwise fall
+    // through so `export =x` parses as a key literally named `export`,
+    // matching what the old regex did on its backtracking path.
+    if (sawSpace && j < raw.length && isKeyStart(raw[j])) {
+      exportPrefix = raw.slice(i, j);
+      i = j;
+    }
+  }
+
+  if (i >= raw.length || !isKeyStart(raw[i])) return null;
+  const keyStart = i;
+  i += 1;
+  while (i < raw.length && isKeyChar(raw[i])) i += 1;
+  const key = raw.slice(keyStart, i);
+
+  const beforeEqStart = i;
+  while (i < raw.length && isWhitespace(raw[i])) i += 1;
+  if (raw[i] !== '=') return null;
+  const beforeEq = raw.slice(beforeEqStart, i);
+  i += 1;
+
+  const afterEqStart = i;
+  while (i < raw.length && isWhitespace(raw[i])) i += 1;
+  const afterEq = raw.slice(afterEqStart, i);
+
+  return { lead, exportPrefix, key, beforeEq, afterEq, rest: raw.slice(i) };
+}
 
 /**
  * Splits trailing commentary from the part after `=`.
@@ -104,9 +158,9 @@ export function parseEnvDocument(text) {
     if (trimmed === '') return { kind: 'blank', raw };
     if (trimmed.startsWith('#')) return { kind: 'comment', raw };
 
-    const match = ASSIGNMENT.exec(raw);
-    if (!match) return { kind: 'other', raw };
-    const [, lead, exportPrefix = '', key, beforeEq = '', afterEq = '', rest] = match;
+    const parsedLine = parseAssignment(raw);
+    if (!parsedLine) return { kind: 'other', raw };
+    const { lead, exportPrefix, key, beforeEq, afterEq, rest } = parsedLine;
     const parsed = parseEnvValue(rest);
     if (!parsed.wellFormed) return { kind: 'other', raw };
     return {
