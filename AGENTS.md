@@ -257,10 +257,11 @@ disagree, CONTRIBUTING.md is authoritative and this list is stale.
     token. `enc:v1:` tokens must stay decryptable forever. `PCB_ENV_*` key
     variables and empty values are never encrypted.
 40. **A live `.env` reload never loses a working config.** Invalid reloads are
-    logged and ignored; a real environment variable wins over the file; a
-    plaintext value written to an encrypted file is re-encrypted in place.
-    Rotating a credential drops cached tokens/logins and cached decrypted
-    headers so the next request uses the new value.
+    rolled back (environment, snapshots, managed keys) after being logged; a
+    real environment variable wins over the file; a plaintext value written to
+    an encrypted file is re-encrypted in place. Rotating a credential drops
+    cached tokens/logins, discards a login that was already in flight, and
+    drops cached decrypted headers so the next request uses the new value.
 
 Full rationale: [docs/CONTRIBUTING.md#invariants](docs/CONTRIBUTING.md#invariants).
 

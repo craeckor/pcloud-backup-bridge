@@ -52,6 +52,7 @@ export class PCloudClient {
   constructor({
     apiHost,
     auth,
+    authParam = '',
     username,
     password,
     tfaSecret = '',
@@ -82,10 +83,15 @@ export class PCloudClient {
     this._authToken = this.auth;
     // pCloud accepts two different credential parameters and they are not
     // interchangeable: OAuth2 tokens (from oauth2_token) must be sent as
-    // `access_token`, while the legacy token returned by `getauth` must be
-    // sent as `auth`. Sending an OAuth token as `auth` fails with result 2000.
-    this._tokenParam = this.auth ? 'access_token' : 'auth';
+    // `access_token`, while the token returned by `getauth`, `/login` or
+    // `/tfa_login` must be sent as `auth`. Sending an OAuth token as `auth`
+    // fails with result 2000. `authParam` lets an operator say which kind of
+    // token PCLOUD_AUTH holds (the `login-password` command prints it).
+    this._tokenParam = authParam || (this.auth ? 'access_token' : 'auth');
     this._authPromise = null;
+    // Bumped whenever the credential material changes. An in-flight login
+    // captures the value and refuses to publish its token if it is stale.
+    this._authGeneration = 0;
   }
 
   /**
@@ -100,6 +106,7 @@ export class PCloudClient {
   _invalidateAuth() {
     this._authToken = '';
     this._authPromise = null;
+    this._authGeneration += 1;
   }
 
   /**
@@ -110,28 +117,34 @@ export class PCloudClient {
    * so a rotated PCLOUD_AUTH takes effect on the next call and an in-flight
    * login attempt from the old credentials cannot win a race with the new ones.
    */
-  updateConfig({ apiHost, scheme, auth, username, password, tfaSecret } = {}) {
+  updateConfig({ apiHost, scheme, auth, authParam, username, password, tfaSecret, retries } = {}) {
     const before = {
       scheme: this.scheme,
       apiHost: this.apiHost,
       auth: this.auth,
+      authParam: this._tokenParam,
       username: this.username,
       password: this.password,
       tfaSecret: this.tfaSecret,
     };
+    if (retries !== undefined) this.retries = retries;
     if (scheme !== undefined) this.scheme = scheme;
     if (apiHost !== undefined) {
       const schemeMatch = /^(https?):\/\//i.exec(apiHost);
       if (schemeMatch) this.scheme = schemeMatch[1].toLowerCase();
       this.apiHost = trimTrailingSlashes(apiHost.replace(/^https?:\/\//i, ''));
     }
+    const authChanged = auth !== undefined && (auth || '') !== this.auth;
     if (auth !== undefined) this.auth = auth || '';
+    if (authParam !== undefined) this._tokenParam = authParam || (this.auth ? 'access_token' : 'auth');
+    else if (authChanged && this.auth) this._tokenParam = 'access_token';
     if (username !== undefined) this.username = username || '';
     if (password !== undefined) this.password = password || '';
     if (tfaSecret !== undefined) this.tfaSecret = tfaSecret || '';
 
     const credentialsChanged =
       before.auth !== this.auth ||
+      before.authParam !== this._tokenParam ||
       before.username !== this.username ||
       before.password !== this.password ||
       before.tfaSecret !== this.tfaSecret ||
@@ -141,11 +154,8 @@ export class PCloudClient {
       // Drop any cached session token and in-flight login: the next call must
       // use the new credential, not the one that was valid a moment ago.
       this._authToken = this.auth;
-      // An explicit PCLOUD_AUTH is an OAuth bearer token (`access_token`);
-      // without one the client logs in with username/password and receives a
-      // session token (`auth`). Recompute the parameter on every rotation.
-      this._tokenParam = this.auth ? 'access_token' : 'auth';
       this._authPromise = null;
+      this._authGeneration += 1;
     }
   }
 
@@ -311,9 +321,7 @@ export class PCloudClient {
     }
 
     let err;
-    if (second.result === 2000 || second.result === 2094 || second.result === 1000) {
-      err = fromPCloud(second, 'tfa_login');
-    } else {
+    if (second.result === 2012) {
       err = new AppError(
         `pCloud rejected the two-factor code (${second.error || `result ${second.result}`}). ` +
           'Check PCLOUD_TFA_SECRET (or the clock) and try again.',
@@ -323,6 +331,18 @@ export class PCloudClient {
           details: { method: 'tfa_login', result: second.result, upstream: true },
         },
       );
+    } else if (second.result === 2000 || second.result === 2094 || second.result === 1000) {
+      err = fromPCloud(second, 'tfa_login');
+    } else if (second.result >= 5000) {
+      // A server-side failure is not an invalid code; retrying the code would
+      // only make the user generate a fresh TOTP for nothing.
+      err = new AppError(`pCloud tfa_login failed with result ${second.result}`, {
+        status: 502,
+        code: 'upstream_error',
+        details: { method: 'tfa_login', result: second.result, upstream: true },
+      });
+    } else {
+      err = fromPCloud(second, 'tfa_login');
     }
     this.health?.recordFailure(err, 'tfa_login');
     throw err;
@@ -336,13 +356,25 @@ export class PCloudClient {
     }
     if (!this._authPromise) {
       this._authPromise = (async () => {
-        const { auth } = await this.loginPassword();
-        if (!auth) throw upstreamError('pCloud did not return an auth token');
-        this._authToken = auth;
-        // The login endpoint returns a session token, which travels in `auth`.
-        this._tokenParam = 'auth';
-        this.logger?.info('pCloud login succeeded', { host: this.apiHost });
-        return this._authToken;
+        // The credential can be rotated (live .env reload) while a login is in
+        // flight. Retry with the new credential rather than publishing a token
+        // that belongs to the old one — that would silently undo the rotation.
+        for (let attempt = 0; attempt < 3; attempt += 1) {
+          if (this._authToken) return this._authToken;
+          const generation = this._authGeneration;
+          const { auth } = await this.loginPassword();
+          if (!auth) throw upstreamError('pCloud did not return an auth token');
+          if (generation !== this._authGeneration) continue;
+          this._authToken = auth;
+          // The login endpoint returns a session token, which travels in `auth`.
+          this._tokenParam = 'auth';
+          this.logger?.info('pCloud login succeeded', { host: this.apiHost });
+          return this._authToken;
+        }
+        throw new AppError('pCloud credentials changed repeatedly during login', {
+          status: 401,
+          code: 'pcloud_auth_failed',
+        });
       })().finally(() => {
         this._authPromise = null;
       });
@@ -409,18 +441,25 @@ export class PCloudClient {
 
         const err = fromPCloud(payload, method);
         // Auth failures are terminal: retrying an expired or revoked token
-        // just delays the error and burns rate limit.
-        const retryable = err.code !== 'pcloud_auth_failed' && (err.status === 429 || err.status >= 500);
-        if (!retryable || attempt === retries) {
-          this.health?.recordFailure(err, method);
-          if (err.code === 'pcloud_auth_failed') this._invalidateAuth();
-          throw err;
-        }
+        // just delays the error and burns rate limit. Only 4xxx (rate limit)
+        // and 5xxx (server) are transient per pCloud's error classes; a 2xxx
+        // validation error (bad name, missing folder) must not be retried.
+        const result = Number(payload.result);
+        const transientResult = result === 4000 || result >= 5000 || (result >= 1900 && result < 2000);
+        const retryable = err.code !== 'pcloud_auth_failed' && transientResult;
+        if (!retryable || attempt === retries) throw err;
         lastError = err;
       } catch (err) {
         if (err instanceof AppError && err.code === 'pcloud_auth_failed') {
           this.health?.recordFailure(err, method);
           this._invalidateAuth();
+          throw err;
+        }
+        if (err instanceof AppError && err.details?.result !== undefined) {
+          // Classified from a pCloud result code: retryability was already
+          // decided above, so a non-transient result (3xxx, 2008, ...) must
+          // not sneak back in just because its HTTP status is >= 500.
+          this.health?.recordFailure(err, method);
           throw err;
         }
         if (err instanceof AppError && !(err.status === 429 || err.status >= 500)) {
@@ -444,8 +483,9 @@ export class PCloudClient {
         lastError = wrapped;
       }
     }
+    // Every exit path in the loop returns or throws, so this is unreachable in
+    // practice; keep a defensive throw rather than an implicit undefined return.
     const finalError = lastError ?? upstreamError(`pCloud request failed for ${method}`);
-    this.health?.recordFailure(finalError, method);
     throw finalError;
   }
 
@@ -593,19 +633,34 @@ export class PCloudClient {
       res = await this.fetch(url, init);
     } catch (err) {
       const safe = redactMessage(err);
-      throw upstreamError(`pCloud upload failed: ${safe}`, { method: 'uploadfile' });
+      const wrapped = upstreamError(`pCloud upload failed: ${safe}`, { method: 'uploadfile' });
+      // A client that disconnects mid-upload aborts this request through the
+      // caller's signal. That is normal traffic, not a pCloud outage, so it
+      // must not flip /health to degraded.
+      if (!signal?.aborted) this.health?.recordFailure(wrapped, 'uploadfile');
+      throw wrapped;
     }
     const text = await res.text();
     let payload;
     try {
       payload = JSON.parse(text);
     } catch {
-      throw upstreamError('pCloud returned non-JSON response for uploadfile', {
+      const wrapped = upstreamError('pCloud returned non-JSON response for uploadfile', {
         status: res.status,
         body: redactDetails(text.slice(0, 500)),
       });
+      this.health?.recordFailure(wrapped, 'uploadfile');
+      throw wrapped;
     }
-    if (payload.result !== 0) throw fromPCloud(payload, 'uploadfile');
+    if (payload.result !== 0) {
+      // A rejected upload is an upstream failure like any other; without this
+      // /health stayed "ok" through a run of failed uploads because they never
+      // go through call().
+      const err = fromPCloud(payload, 'uploadfile');
+      this.health?.recordFailure(err, 'uploadfile');
+      throw err;
+    }
+    this.health?.recordSuccess('uploadfile');
     return payload;
   }
 
@@ -629,7 +684,20 @@ export class PCloudClient {
     // pCloud download hosts are pcloud.com/pcloudcdn.com (and the local mock is
     // on loopback when the API host itself is loopback).
     const hostname = host.replace(/:\d+$/, '').toLowerCase();
-    const mockLoopback = /^(127\.|localhost$|\[?::1\]?)/.test(this.apiHost) && /^\d+\.\d+\.\d+\.\d+$|^localhost$/.test(hostname);
+    const isLoopbackHost =
+      hostname === 'localhost' ||
+      hostname === '::1' ||
+      hostname === '[::1]' ||
+      /^127(\.\d{1,3}){3}$/.test(hostname);
+    const isLocalApi =
+      this.apiHost === 'localhost' ||
+      /^127(\.\d{1,3}){3}$/.test(this.apiHost.replace(/:\d+$/, '')) ||
+      this.apiHost.startsWith('[::1]');
+    // The mock exception must be loopback-to-loopback. Any other IPv4 (for
+    // example 169.254.169.254 metadata or 10.x.x.x) is not a pCloud download
+    // host and must be refused, or a hostile getfilelink response becomes an
+    // SSRF against the host's internal network.
+    const mockLoopback = isLocalApi && isLoopbackHost;
     const isPCloud = hostname === 'pcloud.com' || hostname.endsWith('.pcloud.com') || hostname.endsWith('.pcloudcdn.com');
     if (!isPCloud && !mockLoopback) {
       throw upstreamError('pCloud returned a download host outside pcloud.com', { fileid });
@@ -672,7 +740,12 @@ export class PCloudClient {
       if (timer) clearTimeout(timer);
     }
     if (!res.ok) {
-      throw upstreamError(`Download failed with HTTP ${res.status}`, { fileid, status: res.status });
+      // Cancel the unused body so the socket is returned to the pool now
+      // instead of waiting for garbage collection.
+      await res.body?.cancel?.().catch(() => {});
+      const err = upstreamError(`Download failed with HTTP ${res.status}`, { fileid, status: res.status });
+      this.health?.recordFailure(err, 'download');
+      throw err;
     }
     return { stream: res.body, contentLength: Number(res.headers.get('content-length')) || undefined, url };
   }

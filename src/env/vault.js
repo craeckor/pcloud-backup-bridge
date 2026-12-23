@@ -1,5 +1,5 @@
-import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
-import { chmod, rename, writeFile } from 'node:fs/promises';
+import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { chmod, rename, rm, writeFile } from 'node:fs/promises';
 import { dirname, resolve } from 'node:path';
 import { AppError } from '../util/errors.js';
 import {
@@ -92,6 +92,19 @@ export function resolveEnvKey({ envFile, env = process.env, keyFile } = {}) {
   let privateKey = explicitPrivate || String(fileValues?.[ENV_KEY_VARS.private] || '').trim();
   let publicKey = explicitPublic || String(fileValues?.[ENV_KEY_VARS.public] || '').trim();
 
+  // A self-contained env file may carry its own key pair. Honour it as a last
+  // resort so `env encrypt`/`env decrypt` agree with what `serve` does at
+  // runtime instead of minting a second, different key.
+  if (!privateKey && !publicKey && envFile) {
+    try {
+      const inline = parseDotEnv(readFileSync(envFile, 'utf8'));
+      privateKey = String(inline[ENV_KEY_VARS.private] || '').trim();
+      publicKey = String(inline[ENV_KEY_VARS.public] || '').trim();
+    } catch {
+      // Unreadable file: no inline key.
+    }
+  }
+
   // An explicit private key in the environment overrides the whole key pair
   // from the file; combining it with the file's public key would report a
   // spurious mismatch even though the operator clearly chose a different key.
@@ -139,7 +152,16 @@ function writeKeyFileSync(path, { privateKey, publicKey }) {
   } catch {
     // Windows has no POSIX mode bits; the file ACL protects it.
   }
-  renameSync(temp, path);
+  try {
+    renameSync(temp, path);
+  } catch (err) {
+    try {
+      rmSync(temp, { force: true });
+    } catch {
+      // best effort
+    }
+    throw err;
+  }
   try {
     chmodSync(path, 0o600);
   } catch {
@@ -291,7 +313,13 @@ export function decryptEnvValues(values, { privateKey, file } = {}) {
 export async function writeFileAtomic(path, text, { mode } = {}) {
   const temp = `${path}.${process.pid}.${Date.now()}.tmp`;
   await writeFile(temp, text, { encoding: 'utf8', ...(mode !== undefined ? { mode } : {}) });
-  await rename(temp, path);
+  try {
+    await rename(temp, path);
+  } catch (err) {
+    // Do not leave the temp sibling behind when the replace fails.
+    await rm(temp, { force: true }).catch(() => {});
+    throw err;
+  }
   if (mode !== undefined) {
     try {
       await chmod(path, mode);

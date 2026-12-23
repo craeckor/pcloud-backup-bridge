@@ -54,6 +54,76 @@ test('CLI: env keygen/encrypt/show/decrypt round-trip in a scratch dir', async (
   }
 });
 
+test('CLI: env show never prints key variables', async () => {
+  const { mkdtempSync, writeFileSync, rmSync } = await import('node:fs');
+  const { tmpdir } = await import('node:os');
+  const { spawn } = await import('node:child_process');
+  const dir = mkdtempSync(join(tmpdir(), 'pcb-cli-show-'));
+  const script = new URL('../bin/pcloud-backup.js', import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, '$1');
+  const run = (args) =>
+    new Promise((resolve) => {
+      const child = spawn(process.execPath, [script, ...args], {
+        cwd: dir,
+        env: { PATH: process.env.PATH, SystemRoot: process.env.SystemRoot },
+      });
+      let stdout = '';
+      let stderr = '';
+      child.stdout.on('data', (d) => (stdout += d));
+      child.stderr.on('data', (d) => (stderr += d));
+      child.on('close', (code) => resolve({ code, stdout, stderr }));
+    });
+  try {
+    const { generateEnvKey, encryptEnvValue } = await import('../src/env/crypto.js');
+    const key = generateEnvKey();
+    writeFileSync(
+      join(dir, '.env'),
+      [
+        `PCB_ENV_PUBLIC_KEY=${key.publicKey}`,
+        `PCB_ENV_PRIVATE_KEY=${key.privateKey}`,
+        `PCLOUD_AUTH=${encryptEnvValue('top-secret', key.publicKey)}`,
+      ].join('\n'),
+    );
+    const shown = await run(['env', 'show', '--json']);
+    assert.equal(shown.code, 0, shown.stderr);
+    const values = JSON.parse(shown.stdout).values;
+    assert.equal(values.PCLOUD_AUTH, 'top-secret');
+    assert.equal(values.PCB_ENV_PRIVATE_KEY, '<redacted>');
+    assert.doesNotMatch(shown.stdout, new RegExp(key.privateKey.slice(0, 16)));
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('CLI: env encrypt refuses to mint a key when ciphertext already exists', async () => {
+  const { mkdtempSync, writeFileSync, rmSync } = await import('node:fs');
+  const { tmpdir } = await import('node:os');
+  const { spawn } = await import('node:child_process');
+  const dir = mkdtempSync(join(tmpdir(), 'pcb-cli-mint-'));
+  const script = new URL('../bin/pcloud-backup.js', import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, '$1');
+  const run = (args) =>
+    new Promise((resolve) => {
+      const child = spawn(process.execPath, [script, ...args], {
+        cwd: dir,
+        env: { PATH: process.env.PATH, SystemRoot: process.env.SystemRoot },
+      });
+      let stdout = '';
+      let stderr = '';
+      child.stdout.on('data', (d) => (stdout += d));
+      child.stderr.on('data', (d) => (stderr += d));
+      child.on('close', (code) => resolve({ code, stdout, stderr }));
+    });
+  try {
+    const { generateEnvKey, encryptEnvValue } = await import('../src/env/crypto.js');
+    const key = generateEnvKey();
+    writeFileSync(join(dir, '.env'), `PCLOUD_AUTH=${encryptEnvValue('old', key.publicKey)}\nNEW=plain\n`);
+    const res = await run(['env', 'encrypt', '--in-place']);
+    assert.notEqual(res.code, 0, 'must not silently create a second key');
+    assert.match(res.stderr, /no key was found/i);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test('CLI: keygen prints a 32 byte base64 key', async () => {
   const h = await startCliHarness();
   try {

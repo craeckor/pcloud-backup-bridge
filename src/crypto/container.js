@@ -202,8 +202,20 @@ function nonceFor(baseNonce, counter) {
 function seal(key, nonce, aad, plaintext) {
   const cipher = createCipheriv(ALGORITHM, key, nonce, { authTagLength: TAG_LENGTH });
   cipher.setAAD(aad);
-  const body = Buffer.concat([cipher.update(plaintext), cipher.final()]);
-  return Buffer.concat([body, cipher.getAuthTag()]);
+  // One preallocated output buffer (ciphertext + tag) instead of two concats
+  // per chunk. With 64 MiB chunks and 32 concurrent uploads the extra copies
+  // were several GiB of transient allocation.
+  const out = Buffer.allocUnsafe(plaintext.length + TAG_LENGTH);
+  const first = cipher.update(plaintext);
+  first.copy(out, 0);
+  let offset = first.length;
+  const rest = cipher.final();
+  if (rest.length) {
+    rest.copy(out, offset);
+    offset += rest.length;
+  }
+  cipher.getAuthTag().copy(out, offset);
+  return out;
 }
 
 function open(key, nonce, aad, ciphertext) {
@@ -214,7 +226,10 @@ function open(key, nonce, aad, ciphertext) {
   decipher.setAAD(aad);
   decipher.setAuthTag(tag);
   try {
-    return Buffer.concat([decipher.update(body), decipher.final()]);
+    const first = decipher.update(body);
+    const rest = decipher.final();
+    if (!rest.length) return first;
+    return Buffer.concat([first, rest]);
   } catch (err) {
     throw new CryptoError('Authentication failed: wrong key, wrong passphrase, or corrupted data', {
       reason: err.message,
@@ -555,7 +570,10 @@ export function decryptStream(source, options = {}) {
         }
 
         if (!(await need(5 + len))) throw new CryptoError('Truncated container');
-        const ct = Buffer.from(buf.subarray(pos + 5, pos + 5 + len));
+        // A view, not a copy: `open()` reads this synchronously and the buffer
+        // is not reused for another frame before the next `need()`. Copying
+        // each 4-64 MiB chunk doubled transient allocation for every download.
+        const ct = buf.subarray(pos + 5, pos + 5 + len);
         pos += 5 + len;
 
         if (type === CHUNK_DATA) {
@@ -714,6 +732,9 @@ export async function readContainerMetadata(buf, { rawKey, passphrase } = {}) {
     return {
       header: { ...header, rawHeader: Buffer.concat([fixed, metaCt]) },
       metadata: JSON.parse(plain.toString('utf8')),
+      // Returned so a caller reading the footer of the same container can
+      // reuse the derived key instead of running scrypt twice per object.
+      key,
     };
   } catch {
     throw new CryptoError('Container metadata is not valid JSON');
@@ -731,7 +752,7 @@ export async function readContainerMetadata(buf, { rawKey, passphrase } = {}) {
  * undefined and fails inside Node's decipher with a type error rather than a
  * CryptoError.
  */
-export async function readContainerFooter(tail, header, { rawKey, passphrase } = {}) {
+export async function readContainerFooter(tail, header, { rawKey, passphrase, key: derivedKey } = {}) {
   if (tail.length < END_FRAME_LENGTH) throw new CryptoError('Container tail is too short');
   // Enforced at runtime too, not just documented: setAAD(undefined) throws a
   // TypeError from inside Node's crypto, which is a confusing way to learn that
@@ -747,12 +768,14 @@ export async function readContainerFooter(tail, header, { rawKey, passphrase } =
 
   const ct = frameBytes.subarray(5);
   const useRaw = Boolean(rawKey) && !header.passphraseDerived;
-  const key = await deriveKey({
-    rawKey: useRaw ? rawKey : undefined,
-    passphrase: useRaw ? undefined : passphrase,
-    salt: header.salt,
-    scrypt: header.scrypt,
-  });
+  const key =
+    derivedKey ??
+    (await deriveKey({
+      rawKey: useRaw ? rawKey : undefined,
+      passphrase: useRaw ? undefined : passphrase,
+      salt: header.salt,
+      scrypt: header.scrypt,
+    }));
   const plain = open(key, nonceFor(header.baseNonce, END_COUNTER), header.rawHeader, ct);
   return {
     size: Number(plain.readBigUInt64BE(0)),

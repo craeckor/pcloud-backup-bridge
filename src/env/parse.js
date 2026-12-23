@@ -68,12 +68,17 @@ function parseAssignment(raw) {
  * Splits trailing commentary from the part after `=`.
  * Only whitespace+`#` is commentary; trailing junk after a closing quote is
  * discarded, matching what parseDotEnv has always done.
+ *
+ * The returned suffix is normalised to start with whitespace. `B="q v"#note`
+ * used to keep `#note` verbatim, and rewriting that line produced
+ * `B=enc:v1:<token>#note` — where `#` is no longer a comment (it must be
+ * preceded by whitespace) and the whole token becomes malformed.
  */
 function suffixAfterQuote(rest) {
   if (!rest) return '';
   const trimmed = rest.trim();
   if (trimmed === '') return rest;
-  if (trimmed.startsWith('#')) return rest;
+  if (trimmed.startsWith('#')) return ` ${trimmed}`;
   return '';
 }
 
@@ -213,11 +218,35 @@ export function rewriteEnvText(text, transform) {
  * \\ escapes. A `#` inside an unquoted value starts a trailing comment only
  * when preceded by whitespace, so `KEY=abc#def` keeps the hash.
  */
+/**
+ * Keys that must never reach an environment object from a file.
+ *
+ * `__proto__` / `constructor` / `prototype` are valid identifiers to the
+ * parser, and assigning them onto a plain object mutates its prototype. A .env
+ * file is external input the watcher re-reads while running, so they are
+ * dropped at the parse boundary rather than at every consumer.
+ */
+const FORBIDDEN_ENV_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+
+export function isSafeEnvKey(name) {
+  return typeof name === 'string' && name.length > 0 && !FORBIDDEN_ENV_KEYS.has(name);
+}
+
 export function parseDotEnv(text) {
   const out = {};
   for (const line of parseEnvDocument(text).lines) {
-    if (line.kind !== 'assignment') continue;
-    out[line.key] = line.value;
+    if (line.kind === 'assignment') {
+      if (!isSafeEnvKey(line.key)) continue;
+      out[line.key] = line.value;
+    } else if (line.kind === 'other') {
+      // A malformed line (unclosed quote) is still a value as far as the
+      // historical parser was concerned: it kept the raw text. Dropping the
+      // key silently would unset a setting the operator wrote. The document
+      // still refuses to rewrite such a line.
+      const malformed = parseAssignment(line.raw);
+      if (!malformed || !isSafeEnvKey(malformed.key)) continue;
+      out[malformed.key] = parseEnvValue(malformed.rest).value;
+    }
   }
   return out;
 }

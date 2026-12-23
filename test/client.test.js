@@ -157,6 +157,102 @@ test('a download host outside pCloud is refused (SSRF)', () => {
   );
 });
 
+test('a loopback API host does not make every IPv4 a valid download host', () => {
+  // The mock exception exists so a local fake pCloud can serve downloads. It
+  // must not accept a non-loopback address, or a hostile getfilelink response
+  // pointing at 169.254.169.254 becomes an SSRF against cloud metadata.
+  const client = new PCloudClient({
+    apiHost: 'http://127.0.0.1:9000',
+    auth: 't',
+    fetchImpl: async () => {},
+    logger: silentLogger,
+  });
+  for (const host of ['169.254.169.254', '10.0.0.1', '192.168.1.1', 'evil.com']) {
+    assert.throws(() => client.downloadUrl({ hosts: [host], path: '/x' }, 1), /outside pcloud\.com/, host);
+  }
+  assert.equal(
+    client.downloadUrl({ hosts: ['127.0.0.1:9000'], path: '/x' }, 1),
+    'http://127.0.0.1:9000/x',
+  );
+});
+
+test('a login in flight cannot publish a token after the credential rotated', async () => {
+  const client = new PCloudClient({
+    apiHost: 'api.pcloud.com',
+    username: 'u',
+    password: 'p',
+    logger: silentLogger,
+  });
+  const calls = [];
+  client.loginPassword = async () => {
+    calls.push(client.password);
+    if (calls.length === 1) {
+      // Rotate the credential while this login is still awaiting.
+      client.updateConfig({ auth: 'new-oauth', authParam: 'access_token', username: '', password: '' });
+      return { auth: 'stale-session', payload: {} };
+    }
+    return { auth: 'fresh', payload: {} };
+  };
+  const token = await client.token();
+  assert.equal(token, 'new-oauth');
+  assert.equal(client._tokenParam, 'access_token');
+});
+
+test('a session token can be sent as auth= instead of access_token=', async () => {
+  const mock = await new MockPCloud().listen();
+  const client = new PCloudClient({
+    apiHost: `http://${mock.host}`,
+    auth: mock.auth,
+    authParam: 'auth',
+    logger: silentLogger,
+    retryBaseDelayMs: 1,
+  });
+  try {
+    await client.userinfo();
+    const { query } = mock.calls.find((c) => c.method === 'userinfo');
+    assert.equal(query.auth, mock.auth);
+    assert.equal(query.access_token, undefined);
+  } finally {
+    await mock.close();
+  }
+});
+
+test('a non-transient pCloud result is not retried', async () => {
+  const mock = await new MockPCloud().listen();
+  const client = new PCloudClient({
+    apiHost: `http://${mock.host}`,
+    auth: mock.auth,
+    logger: silentLogger,
+    retryBaseDelayMs: 1,
+  });
+  try {
+    // 3000 cannot-be-done used to map to HTTP 502 and get retried; it must
+    // fail immediately instead.
+    mock.failNext = { method: 'userinfo', result: 3000, times: 5 };
+    await assert.rejects(() => client.userinfo(), (err) => err.code === 'pcloud_3000');
+    assert.equal(mock.calls.filter((c) => c.method === 'userinfo').length, 1);
+  } finally {
+    await mock.close();
+  }
+});
+
+test('a transient pCloud result is retried', async () => {
+  const mock = await new MockPCloud().listen();
+  const client = new PCloudClient({
+    apiHost: `http://${mock.host}`,
+    auth: mock.auth,
+    logger: silentLogger,
+    retryBaseDelayMs: 1,
+  });
+  try {
+    mock.failNext = { method: 'userinfo', result: 5000, times: 1 };
+    await client.userinfo();
+    assert.equal(mock.calls.filter((c) => c.method === 'userinfo').length, 2);
+  } finally {
+    await mock.close();
+  }
+});
+
 test('an uploadFile transport error never echoes the token URL', async () => {
   const client = new PCloudClient({
     apiHost: 'api.pcloud.com',

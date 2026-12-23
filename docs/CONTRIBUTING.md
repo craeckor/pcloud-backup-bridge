@@ -41,7 +41,9 @@ The client throws rather than sending a chunked body.
 
 ### 3. OAuth tokens use `access_token=`, legacy tokens use `auth=`
 
-`PCloudClient._tokenParam` tracks which one applies.
+`PCloudClient._tokenParam` tracks which one applies. `PCLOUD_AUTH_PARAM` (`auth`
+or `access_token`) overrides the guess when an operator pastes a session token
+into `PCLOUD_AUTH`.
 
 *Why:* sending an OAuth token as `auth` returns result `2000 Log in failed`,
 which looks like an auth problem but is a parameter problem. Both present → `auth`
@@ -289,8 +291,11 @@ turned into a URL, and both `downloadFile()` and `_fetchRange()` use it.
 *Why:* the host and path come from pCloud's JSON — a trusted-response boundary.
 Naive concatenation of `path: "@evil.com/x"` yields
 `https://cdn.pcloud.com@evil.com/x`, whose authority is `evil.com`; `//evil.com`
-does the same via protocol-relative syntax. The check is one regex on the host
-and a `startsWith('/')` test on the path.
+does the same via protocol-relative syntax. The host must be `pcloud.com` or a
+subdomain of `pcloud.com`/`pcloudcdn.com` (or loopback **only** when the API
+host itself is loopback, and only a loopback address — accepting any IPv4 there
+turned a hostile `getfilelink` reply into SSRF against `169.254.169.254` and
+friends), and the path must be a plain absolute path.
 
 ### 29. `maxUploadBytes = 0` is a Content-Length ceiling, not a disk budget
 
@@ -444,9 +449,14 @@ useless without `.env.key` or `PCB_ENV_PRIVATE_KEY`.
 `serve` re-reads the env file on change, decrypts it, re-encrypts plaintext
 values written into an already-encrypted file, and applies the result through
 `createApp().applyConfig(loadConfig(process.env))`. A reload that fails
-validation is logged and the previous configuration stays active. Real
-environment variables still win; keys removed from the file are unset. Rotating
-a credential drops cached tokens/logins and cached decrypted headers.
+validation **rolls back**: the listener throws, and `EnvManager.reload()`
+restores `process.env`, the watcher snapshots and the managed-key set, so the
+previous configuration stays active in fact and not just in the log. Real
+environment variables still win (whitespace-only counts as unset); keys removed
+from the file are unset; `__proto__`/`constructor`/`prototype` never reach the
+environment. Rotating a credential drops cached tokens/logins and cached
+decrypted headers, and a login that was in flight when the credential changed
+is discarded rather than published.
 
 *Why:* editing `.env` on a server should not require restarting a bridge that
 may be mid-upload, and a typo must not take a working service down.

@@ -201,6 +201,13 @@ export async function spoolToTemp(body, { maxBytes = 0, onProgress, openStream =
       if (failed) throw failed;
       size += chunk.length;
       if (size > effectiveMax) {
+        // Destroy the source so a client that keeps streaming past the limit
+        // cannot hold the socket open until the write side closes.
+        try {
+          body?.destroy?.();
+        } catch {
+          // best effort
+        }
         throw payloadTooLarge(
           `Upload exceeds the ${maxBytes > 0 ? 'configured' : 'default spool'} limit of ${effectiveMax} bytes`,
         );
@@ -319,11 +326,20 @@ export class BackupStore {
    * When the backup folder, encryption or chunk size changes, cached decrypted
    * metadata is dropped because it belongs to the previous configuration.
    */
-  updateConfig({ backupFolder, encryption, chunkSize, metadataConcurrency, folderCacheSize } = {}) {
+  updateConfig({
+    backupFolder,
+    encryption,
+    chunkSize,
+    metadataConcurrency,
+    folderCacheSize,
+    metadataCacheEntries,
+  } = {}) {
     let invalidate = false;
+    let treeChanged = false;
     if (backupFolder !== undefined && backupFolder !== this.backupFolder) {
       this.backupFolder = backupFolder;
       invalidate = true;
+      treeChanged = true;
     }
     if (encryption !== undefined) {
       const before = this.encryption;
@@ -334,15 +350,20 @@ export class BackupStore {
         before?.passphrase !== encryption?.passphrase
       ) {
         invalidate = true;
+        treeChanged = true;
       }
     }
     if (chunkSize !== undefined) this.chunkSize = chunkSize;
     if (metadataConcurrency !== undefined) this.metadataConcurrency = metadataConcurrency;
     if (folderCacheSize !== undefined) this._folderCacheSize = folderCacheSize;
+    if (metadataCacheEntries !== undefined) this.cache?.setMax?.(metadataCacheEntries);
     if (invalidate) {
       this.cache?.clear?.();
       this._parentById.clear();
     }
+    // Folder ids are keyed by pCloud path, so they stay valid across an
+    // encryption change but not across a backup-folder change.
+    if (treeChanged) this._folderIds.clear();
   }
 
   /**
@@ -467,9 +488,11 @@ export class BackupStore {
       }
     } catch (err) {
       // A folder deleted or renamed in pCloud while the bridge is running
-      // leaves a stale id in the cache. pCloud answers 2005/2004; drop the
-      // stale subtree and resolve once more instead of failing every upload.
-      if (!retried && (err?.code === 'pcloud_2005' || err?.code === 'pcloud_2004')) {
+      // leaves a stale id in the cache. pCloud answers 2005/2002/2004; drop
+      // the stale subtree and resolve once more instead of failing every
+      // upload. (2002 is documented for createfolderifnotexists when a parent
+      // component no longer exists.)
+      if (!retried && ['pcloud_2005', 'pcloud_2004', 'pcloud_2002'].includes(err?.code)) {
         this._invalidateFolderTree(clean);
         return this.ensureFolder(path, { retried: true });
       }
@@ -614,7 +637,7 @@ export class BackupStore {
       head = await this._fetchRange(entry.fileid, 0, probeHeader.headerLength - 1);
       if (head.length < probeHeader.headerLength) throw new CryptoError('Container header is truncated');
     }
-    const { header, metadata } = await readContainerMetadata(head, this._decryptOptions());
+    const { header, metadata, key } = await readContainerMetadata(head, this._decryptOptions());
 
     // The plaintext size and checksum live in the terminator at the tail.
     //
@@ -627,7 +650,7 @@ export class BackupStore {
     let footer = {};
     try {
       const tail = await this._fetchRange(entry.fileid, Math.max(0, entry.size - FOOTER_PROBE_BYTES), entry.size - 1);
-      footer = await readContainerFooter(tail, header, this._decryptOptions());
+      footer = await readContainerFooter(tail, header, { ...this._decryptOptions(), key });
     } catch (err) {
       this.logger?.debug('Could not read container footer', { id: entry.fileid, message: err.message });
     }
@@ -678,6 +701,9 @@ export class BackupStore {
       if (timer) clearTimeout(timer);
     }
     if (!res.ok) {
+      // A failed response still holds a body stream and its keep-alive socket;
+      // cancel it before throwing so it is released immediately, not on GC.
+      await res.body?.cancel?.().catch(() => {});
       throw upstreamError(`Failed to read object range (HTTP ${res.status})`, { fileid });
     }
     // Read only what we need, then cancel. This applies to 206 too: a buggy
@@ -774,7 +800,7 @@ export class BackupStore {
     } catch (err) {
       // The cached folder id can be stale if the folder was deleted in pCloud
       // while the bridge was running. Drop the cache and resolve it once more.
-      if (err?.code === 'pcloud_2005' || err?.code === 'pcloud_2004') {
+      if (['pcloud_2005', 'pcloud_2004', 'pcloud_2002'].includes(err?.code)) {
         const dir = BackupStore.splitName(logicalName).dir;
         const folderPath = dir ? `${this.backupFolder}/${dir}` : this.backupFolder;
         this._invalidateFolderTree(folderPath);
@@ -782,7 +808,7 @@ export class BackupStore {
         try {
           existing = await this._findFile(folderid, base);
         } catch (retryErr) {
-          if (retryErr?.code === 'pcloud_2005' || retryErr?.code === 'pcloud_2004') existing = null;
+          if (['pcloud_2005', 'pcloud_2004', 'pcloud_2002'].includes(retryErr?.code)) existing = null;
           else throw retryErr;
         }
       } else {
@@ -868,10 +894,18 @@ export class BackupStore {
       // whole process. pipeline() propagates it to the destination instead.
       // The final stage is an identity generator, so `pipeline` returns a
       // stream (not a promise) that the upload's try/finally already handles.
-      const drain = (source) =>
-        pipeline(Readable.from(source), meter, async function* (piped) {
-          yield* piped;
+      const drain = (source) => {
+        const piped = pipeline(Readable.from(source), meter, async function* (chunks) {
+          yield* chunks;
         });
+        // pipeline() returns a stream; attach a no-op error listener so a
+        // late source error on an abandoned pipeline (for example when
+        // encryptStream throws before consuming it) is never an unhandled
+        // 'error' event that kills the process. The real error still rejects
+        // through client.uploadFile's own consumption.
+        piped.on('error', () => {});
+        return piped;
+      };
       if (this.encryptionEnabled) {
         // The container size is deterministic given the plaintext size, chunk
         // size and metadata, so it can be computed before streaming.
@@ -900,6 +934,10 @@ export class BackupStore {
       uploadOk = true;
     } finally {
       this.health?.endTransfer('upload', uploadOk);
+      // Tear down the upload body if it was never fully consumed (a pCloud
+      // rejection, a client abort, or a synchronous encryptStream throw), so
+      // the source stream and its meter are released deterministically.
+      if (uploadBody && !uploadBody.readableEnded) uploadBody.destroy?.();
       // Release the temp file (and its directory) on success and on every
       // failure path.
       await spooled?.cleanup(spooled.stream);
@@ -1007,6 +1045,21 @@ export class BackupStore {
   async open(fileid) {
     const meta = await this._assertInBackupFolder(fileid);
 
+    // Determine the plaintext size BEFORE opening the download body. Doing it
+    // afterwards left the upstream response stream open (unconsumed, no
+    // timeout) across two extra round-trips, and orphaned it entirely if
+    // readMetadata threw. readMetadata caches the result, so repeated downloads
+    // do not re-fetch the header.
+    let plaintextSize;
+    if (this.encryptionEnabled) {
+      try {
+        const cached = await this.readMetadata(meta);
+        plaintextSize = cached.plaintextSize;
+      } catch (err) {
+        this.logger?.debug('Could not determine plaintext size', { id: fileid, message: err.message });
+      }
+    }
+
     const { stream } = await this.client.downloadFile(fileid);
     const nodeStream = Readable.fromWeb(stream);
 
@@ -1017,18 +1070,15 @@ export class BackupStore {
       };
     }
 
-    // The plaintext size lives in the container terminator; read it so the
-    // HTTP layer can send an accurate Content-Length. readMetadata caches the
-    // result, so repeated downloads do not re-fetch the header.
-    let plaintextSize;
+    let decrypted;
     try {
-      const cached = await this.readMetadata(meta);
-      plaintextSize = cached.plaintextSize;
+      decrypted = decryptStream(nodeStream, this._decryptOptions());
     } catch (err) {
-      this.logger?.debug('Could not determine plaintext size', { id: fileid, message: err.message });
+      // A throw here (e.g. an invalid configured key) must not leave the
+      // upstream body open with no consumer.
+      nodeStream.destroy(err);
+      throw err;
     }
-
-    const decrypted = decryptStream(nodeStream, this._decryptOptions());
     return {
       stream: decrypted,
       result: decrypted.result,

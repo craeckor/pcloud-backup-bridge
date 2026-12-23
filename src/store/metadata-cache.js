@@ -70,6 +70,20 @@ export class MetadataCache {
     this.byFileid.delete(fileid);
   }
 
+  /** Changes the entry cap without dropping what is already cached. */
+  setMax(max) {
+    if (!Number.isFinite(max) || max <= 0) return;
+    this.max = max;
+    while (this.map.size > this.max) {
+      const oldest = this.map.keys().next().value;
+      if (oldest === undefined) break;
+      this.map.delete(oldest);
+      const owner = this.owner.get(oldest);
+      this.owner.delete(oldest);
+      if (owner !== undefined) this._untrack(owner, oldest);
+    }
+  }
+
   clear() {
     this.map.clear();
     this.byFileid.clear();

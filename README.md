@@ -72,13 +72,17 @@ ephemeral key and random nonce per value.
 pcloud-backup env keygen                # creates .env.key (private + public key)
 pcloud-backup env encrypt --in-place    # encrypts every plaintext value in .env
 pcloud-backup env status                # which values are encrypted, which are not
-pcloud-backup env show                  # print decrypted KEY=value pairs
+pcloud-backup env show                  # print decrypted KEY=value pairs (key vars redacted)
 pcloud-backup env decrypt               # print a decrypted copy to stdout
 pcloud-backup env export-key --out key.txt        # export the private key (back it up!)
 pcloud-backup env export-key --public             # only the public key
-pcloud-backup env import-key --private-key '...'  # install a key on another machine
+pcloud-backup env import-key --private-key '...'  # install a key on another machine (needs --force to replace)
 pcloud-backup env export --decrypted              # print the decrypted env file
 ```
+
+`env encrypt --in-place` refuses to mint a new key when the file already holds
+`enc:v1:` values and the matching key is missing — that would leave the old
+values undecryptable. Restore the key, or pass `--force` to accept it.
 
 - The **private key** lives in `.env.key` next to the `.env` (or in
   `PCB_ENV_PRIVATE_KEY`, or at `PCB_ENV_KEY_FILE`, or in `--key-file`). Keep it
@@ -91,7 +95,8 @@ pcloud-backup env export --decrypted              # print the decrypted env file
   key is available (from `env keygen`, `PCB_ENV_PRIVATE_KEY` or `--key-file`).
   With no key configured the file is left untouched and a warning is logged.
   An edited value takes effect immediately without a restart. Invalid edits are
-  logged and the previous configuration stays active.
+  logged and rolled back completely — the environment, the previous
+  configuration and the watcher state all stay as they were.
 - Real environment variables still win over the file, at startup and on reload.
 - `pcloud-backup env watch` watches a file without running the bridge; `serve`
   does this automatically.
@@ -181,8 +186,10 @@ whitespace are stripped, so a sloppy terminal paste still works.
 > **Which method should I use?** `login` on a workstation, `login-manual` on a
 > server. They are separate commands; `login` remains the default.
 
-> **No redirect URI registered?** pCloud rejects unregistered redirect URIs
-> (`This 'redirect_uri' is not autorized.`). The `code` flow works without one:
+> **No redirect URI registered?** The pCloud docs say `redirect_uri` is optional
+> for the code flow (the code is then displayed to the user) and mandatory for
+> the token flow; in practice pCloud rejects an unregistered `redirect_uri`
+> (`This 'redirect_uri' is not autorized.`). Omitting it entirely works:
 > open
 > `https://my.pcloud.com/oauth2/authorize?client_id=YOUR_CLIENT_ID&response_type=code`,
 > approve the app, then exchange the displayed code:
@@ -195,10 +202,12 @@ whitespace are stripped, so a sloppy terminal paste still works.
 
 ### Option B — token from the pCloud web UI
 
-Open the authorize URL manually with `response_type=token`:
+Open the authorize URL manually with `response_type=token`. The docs make
+`redirect_uri` mandatory for the token flow, so register one (for example
+`http://localhost`) and include it:
 
 ```
-https://my.pcloud.com/oauth2/authorize?client_id=YOUR_CLIENT_ID&response_type=token
+https://my.pcloud.com/oauth2/authorize?client_id=YOUR_CLIENT_ID&response_type=token&redirect_uri=http://localhost
 ```
 
 After approving, the token is in the URL fragment (`#access_token=...`).
@@ -208,6 +217,12 @@ After approving, the token is in the URL fragment (`#access_token=...`).
 > `PCLOUD_AUTH` is sent as `access_token`, while a session token obtained from
 > `/login` (username/password login, with or without 2FA) is sent as `auth`.
 > Sending an OAuth token as `auth` fails with `2000 Log in failed`.
+>
+> If you pasted a session token (from `login-password` or the web UI) into
+> `PCLOUD_AUTH`, set `PCLOUD_AUTH_PARAM=auth` so it is sent in the parameter it
+> was issued for. `login-password` prints that line for you. Without the
+> setting the default is unchanged: `access_token` when `PCLOUD_AUTH` is set,
+> `auth` when the bridge logs in with username/password.
 
 ---
 
@@ -304,8 +319,16 @@ PCLOUD_PASSWORD=...
 ```
 
 The bridge logs in once and caches the token in memory. Only use this over TLS.
-The login parameters are POSTed in a form-encoded body (never the query string),
-and both `/login` and `/tfa_login` are used; a returned token is sent as `auth=`.
+The login parameters are POSTed in a form-encoded body (never the query string).
+A returned token is a session token and is sent as `auth=`.
+
+> **About `/login` and `/tfa_login`.** Neither method appears in the public
+> documentation at <https://docs.pcloud.com> (the documented way to get an
+> `auth` token is `userinfo?getauth=1` with the global `username`/`password`
+> parameters). Both endpoints in the flow below are *live-verified* against the
+> real API, including on 2FA accounts, where the documented `getauth=1` form
+> does not work. Treat them as stable-in-practice private endpoints rather than
+> documented contract.
 
 #### Accounts with two-factor authentication
 
@@ -335,7 +358,7 @@ To mint a token once without leaving the secret in the environment:
 
 ```bash
 node bin/pcloud-backup.js login-password --code 123456 --trust-device
-# prints PCLOUD_AUTH=..., PCLOUD_API_HOST=..., PCLOUD_LOCATION=...
+# prints PCLOUD_AUTH=..., PCLOUD_AUTH_PARAM=auth, PCLOUD_API_HOST=..., PCLOUD_LOCATION=...
 ```
 
 `--code` overrides `PCLOUD_TFA_SECRET`; `--trust-device` asks pCloud to remember
@@ -356,7 +379,8 @@ full list.
 
 | Variable | Default | Purpose |
 | --- | --- | --- |
-| `PCLOUD_AUTH` | — | Bearer token (recommended) |
+| `PCLOUD_AUTH` | — | Bearer or session token (recommended) |
+| `PCLOUD_AUTH_PARAM` | derived | `access_token` or `auth`; default `access_token` when `PCLOUD_AUTH` is set, else `auth` |
 | `PCB_ENV_PRIVATE_KEY` / `PCB_ENV_PUBLIC_KEY` | — | Key pair for decrypting/encrypting `enc:v1:` env values (otherwise `.env.key`) |
 | `PCB_ENV_KEY_FILE` | `.env.key` | Path to the env encryption key file |
 | `PCLOUD_USERNAME` / `PCLOUD_PASSWORD` | — | Alternative login |
@@ -1042,6 +1066,10 @@ Implemented against <https://docs.pcloud.com>:
 | `deletefile` | deletion |
 | `listrevisions` | revision listing |
 | `oauth2_token` | code flow token exchange |
+| `login`, `tfa_login` | username/password login and 2FA (live-verified, not in the public docs) |
+| `getapiserver` | host discovery (`getApiServer`) |
+| `checksumfile` | available (`checksumFile`), not on the hot path |
+| `listtokens`, `logout` | CLI only (`token`), with the caveats above |
 
 ## License
 

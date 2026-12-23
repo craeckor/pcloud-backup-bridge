@@ -46,6 +46,18 @@ test('backup folder is normalised', () => {
   assert.equal(loadConfig({ ...baseEnv, PCLOUD_BACKUP_FOLDER: '\\a\\b' }).backupFolder, '/a/b');
 });
 
+test('the token parameter is derived from how the credential was obtained', () => {
+  assert.equal(loadConfig({ ...baseEnv }).authParam, 'access_token');
+  assert.equal(
+    loadConfig({ PCLOUD_USERNAME: 'a@b.c', PCLOUD_PASSWORD: 'pw', BRIDGE_API_TOKEN: 'x' }).authParam,
+    'auth',
+  );
+  // A session token pasted into PCLOUD_AUTH has to travel in `auth`.
+  assert.equal(loadConfig({ ...baseEnv, PCLOUD_AUTH_PARAM: 'auth' }).authParam, 'auth');
+  assert.equal(loadConfig({ ...baseEnv, PCLOUD_AUTH_PARAM: ' access_token ' }).authParam, 'access_token');
+  assert.throws(() => loadConfig({ ...baseEnv, PCLOUD_AUTH_PARAM: 'token' }), /PCLOUD_AUTH_PARAM/);
+});
+
 test('missing credentials fail validation', () => {
   assert.throws(() => loadConfig({ BRIDGE_API_TOKEN: 'x' }), /No pCloud credentials/);
 });

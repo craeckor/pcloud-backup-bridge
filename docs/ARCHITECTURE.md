@@ -194,7 +194,7 @@ source of confusion:
 
 | Credential | Env var | Used by | Notes |
 | --- | --- | --- | --- |
-| pCloud OAuth token | `PCLOUD_AUTH` | `PCloudClient` | sent as `access_token=` |
+| pCloud OAuth token | `PCLOUD_AUTH` | `PCloudClient` | sent as `access_token=` (`auth=` when `PCLOUD_AUTH_PARAM=auth`) |
 | pCloud session token | (from `/login`) | `PCloudClient` | sent as `auth=` |
 | pCloud user/password | `PCLOUD_USERNAME`/`_PASSWORD`/`_TFA_SECRET` | `PCloudClient` | lazily POSTs `/login` (then `/tfa_login` if 2FA) |
 | Bridge API token | `BRIDGE_API_TOKEN` | `src/http/auth.js` | clients → bridge only |
@@ -375,9 +375,16 @@ The HTTP layer serialises `AppError.toJSON()` as
 | `checksumfile` | `client.checksumFile` | available, not on the hot path |
 | `oauth2_token` | `oauth.exchangeCode` | code → bearer token |
 
-Not used, and why it matters: `listtokens` only accepts legacy `auth` tokens, and
-`logout` does not actually revoke OAuth tokens (`auth_deleted: false`). Both are
-documented in the README so operators are not surprised.
+`login` and `tfa_login` are **not in the public pCloud documentation**
+(<https://docs.pcloud.com> documents `userinfo?getauth=1` instead). They were
+verified against the live API, including the 2FA challenge (`2297`) → code
+exchange, and are the only flow that works for 2FA accounts. Do not "correct"
+them to `getauth=1`.
+
+Not used on the hot path, and why it matters: `listtokens` only accepts legacy
+`auth` tokens, and `logout` does not actually revoke OAuth tokens
+(`auth_deleted: false`). Both are documented in the README so operators are not
+surprised.
 
 ### Eventual consistency after an upload
 

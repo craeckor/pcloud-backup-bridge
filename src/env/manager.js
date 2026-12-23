@@ -1,8 +1,9 @@
 import { createHash } from 'node:crypto';
-import { existsSync, readFileSync, renameSync, statSync, watch, writeFileSync } from 'node:fs';
+import { existsSync, readFileSync, renameSync, rmSync, statSync, watch, writeFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { AppError } from '../util/errors.js';
 import {
+  ENV_KEY_VARS,
   ENV_VALUE_PREFIX,
   createEnvKeyFile,
   decryptEnvText,
@@ -17,7 +18,7 @@ import {
   writeEnvKeyFile,
 } from './vault.js';
 import { deriveEnvPublicKey, encryptEnvValue } from './crypto.js';
-import { parseEnvDocument, parseDotEnv, serializeEnvDocument } from './parse.js';
+import { isSafeEnvKey, parseEnvDocument, parseDotEnv, serializeEnvDocument } from './parse.js';
 
 /**
  * Live, layered configuration for an encrypted .env file.
@@ -57,6 +58,14 @@ function writeFileAtomicSync(path, text, mode) {
   try {
     renameSync(temp, path);
   } catch {
+    // Remove the temp sibling before falling back; leaving it behind would
+    // leak a file on every failed atomic replace (Windows antivirus locks,
+    // cross-device rename, read-only target).
+    try {
+      rmSync(temp, { force: true });
+    } catch {
+      // best effort
+    }
     writeFileSync(path, text, { encoding: 'utf8' });
   }
 }
@@ -88,9 +97,10 @@ export function applyEnvValues(merged, { env = process.env, managed = new Set(),
   const applied = [];
   const removed = [];
   for (const [key, value] of merged) {
+    if (!isSafeEnvKey(key)) continue;
     if (fixed.has(key)) continue;
     const current = env[key];
-    const blocked = current !== undefined && current !== '' && !managed.has(key);
+    const blocked = current !== undefined && String(current).trim() !== '' && !managed.has(key);
     if (blocked) continue;
     if (current !== value) env[key] = value;
     managed.add(key);
@@ -138,10 +148,10 @@ export class EnvManager {
     this.persistentWatchers = persistentWatchers;
     this.watchEnabled = watchEnabled;
     this.autoEncrypt = autoEncrypt ?? watchEnabled;
-    // Convert a fully plaintext file while watching only when the caller asked
-    // for it (`env watch`). `serve` repairs plaintext values in a file that is
-    // already encrypted, but never rewrites an operator's plaintext .env
-    // unprompted at startup.
+    // Rewriting a fully plaintext file into ciphertext only happens when the
+    // caller asked for it (`serve`, `env watch`), and only when a usable key
+    // pair is available. A plaintext value appearing in a file that already has
+    // encrypted values is re-encrypted regardless of this flag.
     this.encryptPlaintext = encryptPlaintext;
     this.debounceMs = debounceMs;
     this.keyFile = keyFile;
@@ -164,7 +174,7 @@ export class EnvManager {
     this.lastLoaded = new Map(); // file -> { text, hash }
     this.lastSnapshot = new Map(); // file -> { values, encryptedKeys }
     this.keyCache = new Map(); // file -> { signature, key }
-    this.lastKeySignature = null;
+    this.lastKeySignatures = new Map(); // key file path -> mtime/size signature
     this.warnedPlaintextNoKey = false;
     this._closed = false;
   }
@@ -213,11 +223,21 @@ export class EnvManager {
   _prepareEnvironment() {
     const encrypted = [];
     for (const [key, value] of Object.entries(this.env)) {
-      if (key.startsWith('PCB_ENV_')) continue;
+      if (key.startsWith('PCB_ENV_') || !isSafeEnvKey(key)) continue;
       if (isEncryptedEnvValue(value)) encrypted.push(key);
     }
     if (encrypted.length > 0) {
-      const key = this._getKey(this.files.find((f) => existsSync(f)) || this.files[0], '');
+      // Resolve against the first readable env file so an inline key
+      // (PCB_ENV_PRIVATE_KEY in the file) also works when the encrypted values
+      // arrived through the process environment.
+      const file = this.files.find((f) => existsSync(f)) || this.files[0];
+      let fileText = '';
+      try {
+        fileText = readFileSync(file, 'utf8');
+      } catch {
+        // No env file: resolve from environment/key file only.
+      }
+      const key = this._getKey(file, fileText);
       if (!key.privateKey) {
         throw new AppError(
           'Environment contains encrypted values but no env key is available ' +
@@ -239,7 +259,7 @@ export class EnvManager {
     // after decryption and stay fixed for the process lifetime.
     this.fixed = new Set();
     for (const [key, value] of Object.entries(this.env)) {
-      if (value !== undefined && value !== '' && !key.startsWith('PCB_ENV_')) this.fixed.add(key);
+      if (value !== undefined && String(value).trim() !== '' && !key.startsWith('PCB_ENV_')) this.fixed.add(key);
     }
   }
 
@@ -247,17 +267,37 @@ export class EnvManager {
     if (this.envKeyOption) return this.envKeyOption;
 
     const keyFile = this.keyFile || defaultEnvKeyPath(file);
-    let signature = 'none';
+    let fileSignature = 'none';
     try {
       const info = statSync(keyFile);
-      signature = `${info.mtimeMs}:${info.size}`;
+      fileSignature = `${info.mtimeMs}:${info.size}`;
     } catch {
-      signature = 'none';
+      fileSignature = 'none';
+    }
+    // A key variable this manager exported itself (from an inline key or a
+    // previous load) is not an operator override. Passing it back into
+    // resolveEnvKey made the old inline key win forever, so rotating the
+    // inline key pair in the file broke decryption on reload.
+    const envForResolve = { ...this.env };
+    for (const name of [ENV_KEY_VARS.private, ENV_KEY_VARS.public]) {
+      if (this.managed.has(name)) delete envForResolve[name];
+    }
+    // The key can also come from the environment (PCB_ENV_PRIVATE_KEY /
+    // PCB_ENV_PUBLIC_KEY) or be inline in the env file. Include those in the
+    // cache signature so a rotated key is never served from the cache.
+    const envSignature = `${contentHash(envForResolve.PCB_ENV_PRIVATE_KEY || '')}:${contentHash(
+      envForResolve.PCB_ENV_PUBLIC_KEY || '',
+    )}`;
+    let signature = `${fileSignature}:${envSignature}`;
+    try {
+      signature += `:${contentHash(text)}`;
+    } catch {
+      // Hashing is best-effort; the file signature alone still invalidates.
     }
     const cached = this.keyCache.get(file);
     if (!forceReload && cached && cached.signature === signature) return cached.key;
 
-    let key = resolveEnvKey({ envFile: file, env: this.env, keyFile: this.keyFile });
+    let key = resolveEnvKey({ envFile: file, env: envForResolve, keyFile: this.keyFile });
     // A file may carry its own key variables; honour that for portability.
     if (!key.privateKey && !key.publicKey) {
       const inline = parseDotEnv(text);
@@ -265,7 +305,7 @@ export class EnvManager {
         key = resolveEnvKey({
           envFile: file,
           env: {
-            ...this.env,
+            ...envForResolve,
             PCB_ENV_PRIVATE_KEY: inline.PCB_ENV_PRIVATE_KEY,
             PCB_ENV_PUBLIC_KEY: inline.PCB_ENV_PUBLIC_KEY || '',
           },
@@ -358,7 +398,7 @@ export class EnvManager {
    * watcher then picks the change up like a manual edit.
    */
   async setValue(key, value) {
-    if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(key)) {
+    if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(key) || !isSafeEnvKey(key)) {
       throw new AppError('Env key must be an identifier', { status: 400, code: 'bad_request' });
     }
     const file = this.files.at(-1);
@@ -390,9 +430,16 @@ export class EnvManager {
   /**
    * Re-reads files and applies changes. File contents are compared by value, so
    * a watcher event that did not change a value triggers no listener.
+   *
+   * The apply is transactional: if any listener rejects the new values (the
+   * `serve` listener validates them with `loadConfig`), the environment and the
+   * watcher snapshots are restored, so an invalid edit leaves the running
+   * configuration exactly as it was. Without this, `process.env` was already
+   * mutated while the log claimed the previous configuration was still in use.
    */
   reload() {
-    const previous = new Map(this.lastSnapshot);
+    const previousSnapshot = new Map(this.lastSnapshot);
+    const previousLoaded = new Map(this.lastLoaded);
     const loadedFiles = this._readAll({ encryptOnLoad: this.autoEncrypt });
     const nowPaths = new Set(loadedFiles.map((f) => f.path));
     let changed = false;
@@ -403,7 +450,7 @@ export class EnvManager {
       }
     }
     for (const entry of loadedFiles) {
-      const before = previous.get(entry.path);
+      const before = previousSnapshot.get(entry.path);
       if (!before) {
         changed = true;
         continue;
@@ -411,7 +458,29 @@ export class EnvManager {
       if (!sameValues(before.values, entry.values)) changed = true;
     }
 
+    const rollbackSnapshots = () => {
+      this.lastSnapshot = new Map(previousSnapshot);
+      this.lastLoaded = new Map(previousLoaded);
+    };
+
     const merged = this._merge(loadedFiles);
+    // Remember every environment entry the apply can touch before it does.
+    const savedEnv = new Map();
+    for (const key of [...merged.keys(), ...this.managed]) {
+      savedEnv.set(key, Object.prototype.hasOwnProperty.call(this.env, key) ? this.env[key] : undefined);
+    }
+    const savedManaged = new Set(this.managed);
+    const restoreEnv = () => {
+      for (const [key, value] of savedEnv) {
+        if (value === undefined) delete this.env[key];
+        else this.env[key] = value;
+      }
+      for (const key of this.managed) {
+        if (!savedManaged.has(key) && !savedEnv.has(key)) delete this.env[key];
+      }
+      this.managed = savedManaged;
+    };
+
     const result = applyEnvValues(merged, {
       env: this.env,
       managed: this.managed,
@@ -424,12 +493,21 @@ export class EnvManager {
         removed: result.removed,
         files: loadedFiles.map((f) => f.path),
       };
+      let failure = null;
       for (const listener of this.listeners) {
         try {
           listener(payload);
         } catch (err) {
-          this.logger?.warn('Env change listener failed', { error: err?.message ?? String(err) });
+          failure ??= err;
+          this.logger?.warn('Env change listener rejected the reload', {
+            error: err?.message ?? String(err),
+          });
         }
+      }
+      if (failure) {
+        restoreEnv();
+        rollbackSnapshots();
+        throw failure;
       }
     }
     return { changed, ...result };
@@ -446,7 +524,18 @@ export class EnvManager {
     for (const target of targets) {
       try {
         const watcher = watch(target, { persistent: this.persistentWatchers }, () => this._scheduleReload());
-        watcher.on('error', () => {});
+        watcher.on('error', () => {
+          // Drop a failed watcher from the list: leaving it in place made
+          // startWatching() believe it was already attached and prevented a
+          // retry on the next call.
+          const index = this.watchers.indexOf(watcher);
+          if (index !== -1) this.watchers.splice(index, 1);
+          try {
+            watcher.close();
+          } catch {
+            // ignore
+          }
+        });
         this.watchers.push(watcher);
       } catch {
         // A filesystem that cannot watch (some network mounts) degrades to
@@ -483,18 +572,23 @@ export class EnvManager {
         if (!entry) return true;
         return contentHash(current) !== entry.hash;
       });
-      // Also reload when the key file appears or changes: a rotated key must
-      // not leave values decrypted with the previous one.
-      const keyFile = this.keyFile || defaultEnvKeyPath(this.files.at(-1));
-      let keySignature = 'none';
-      try {
-        const info = statSync(keyFile);
-        keySignature = `${info.mtimeMs}:${info.size}`;
-      } catch {
-        keySignature = 'none';
-      }
-      const keyChanged = keySignature !== this.lastKeySignature;
-      this.lastKeySignature = keySignature;
+      // Also reload when any resolved key file appears or changes: a rotated
+      // key must not leave values decrypted with the previous one, and when
+      // `./.env` and `--env <other>` each have their own `.env.key`, checking
+      // only the last one missed a rotation next to the first.
+      const keyChanged = this.files.some((file) => {
+        const keyPath = this.keyFile || defaultEnvKeyPath(file);
+        const seen = this.lastKeySignatures.get(keyPath);
+        let signature = 'none';
+        try {
+          const info = statSync(keyPath);
+          signature = `${info.mtimeMs}:${info.size}`;
+        } catch {
+          signature = 'none';
+        }
+        this.lastKeySignatures.set(keyPath, signature);
+        return signature !== (seen ?? 'none');
+      });
       if (!signaturesChanged && !keyChanged) return;
       const result = this.reload();
       this.logger?.info('Environment file changed', {
@@ -523,6 +617,7 @@ export class EnvManager {
       }
     }
     this.watchers = [];
+    this.listeners.clear();
   }
 }
 

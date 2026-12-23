@@ -58,24 +58,33 @@ export function fromPCloud(payload, method) {
   // different failure from a bad BRIDGE_API_TOKEN. Surface it distinctly so
   // operators do not chase the wrong credential.
   if (code === 1000 || code === 2000 || code === 2094) {
-    return new AppError(
-      `pCloud rejected the configured credential (${message}). ` +
-        'The PCLOUD_AUTH token has expired or been revoked; obtain a new one with ' +
-        '`pcloud-backup login` and restart the bridge.',
-      {
-        status: 502,
-        code: 'pcloud_auth_failed',
-        details: { method, result: code, upstream: true },
-      },
-    );
+    const isPasswordLogin = method === 'login' || method === 'tfa_login';
+    const hint = isPasswordLogin
+      ? 'Check PCLOUD_USERNAME, PCLOUD_PASSWORD and PCLOUD_API_HOST (US vs EU host), then try `pcloud-backup login-password`.'
+      : 'The PCLOUD_AUTH token has expired or been revoked; obtain a new one with ' +
+        '`pcloud-backup login` and restart the bridge.';
+    return new AppError(`pCloud rejected the configured credential (${message}). ${hint}`, {
+      status: 502,
+      code: 'pcloud_auth_failed',
+      details: { method, result: code, upstream: true },
+    });
   }
 
+  // pCloud error classes (docs.pcloud.com/errors/):
+  //   1xxx client misuse / 19xx transient sync, 2xxx invalid operation on user
+  //   data, 3xxx cannot be done, 4xxx rate limit (retryable), 5xxx server
+  //   (retryable). Only 4xxx and 5xxx are retried by the client, so a bad
+  //   filename or a missing folder is reported immediately rather than after
+  //   three attempts.
   let status = 502;
   if (code === 2003) status = 403;
   else if (code === 2009 || code === 2005) status = 404;
   else if (code === 2004) status = 409;
   else if (code === 2008) status = 507;
   else if (code === 4000) status = 429;
+  else if (code >= 2000 && code < 3000) status = 400;
+  else if (code >= 3000 && code < 4000) status = 502;
+  else if (code >= 1000 && code < 2000) status = 400;
 
   return new AppError(message, {
     status,

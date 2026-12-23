@@ -20,6 +20,7 @@ import {
   decryptEnvText,
   defaultEnvKeyPath,
   encryptEnvText,
+  hasEncryptedValues,
   isEncryptedEnvValue,
   listPlaintextKeys,
   resolveEnvKey,
@@ -191,6 +192,10 @@ function writeTextFile(file, text) {
   }
 }
 
+function isEnvKeyVar(name) {
+  return name === 'PCB_ENV_PRIVATE_KEY' || name === 'PCB_ENV_PUBLIC_KEY' || name.startsWith('PCB_ENV_');
+}
+
 function keyContext(flags, file) {
   return resolveEnvKey({
     envFile: file,
@@ -203,6 +208,18 @@ function keyContext(flags, file) {
 function ensureKeyForFile(flags, file, { create = false } = {}) {
   let key = keyContext(flags, file);
   if ((!key.privateKey && !key.publicKey) && create) {
+    // A file that already carries ciphertext must keep being encrypted with the
+    // key that produced it. Minting a new key here left the old tokens
+    // undecryptable while the command still exited 0.
+    if (hasEncryptedValues(readTextFile(file)) && !flags.force) {
+      throw new AppError(
+        `${file} already contains encrypted values but no key was found. ` +
+          'Restore the key (PCB_ENV_PRIVATE_KEY / .env.key / --key-file) and retry, ' +
+          'or pass --force to encrypt the remaining plaintext with a new key ' +
+          '(existing values would stay tied to the lost key).',
+        { status: 400, code: 'env_key_missing' },
+      );
+    }
     const created = createEnvKeyFile({
       envFile: file,
       keyFile: flags['key-file'],
@@ -313,10 +330,20 @@ async function runEnvCommand({ flags, positional }) {
       const key = keyContext(flags, file);
       const decrypted = decryptEnvText(text, key.privateKey);
       const values = parseDotEnv(decrypted);
+      // The usage text promises "never values of keys". A self-contained .env
+      // carries PCB_ENV_PRIVATE_KEY inline; printing it here would dump the
+      // master secret to the terminal (or a CI log) during a routine lookup.
+      // `env decrypt` / `env export --decrypted` exist for a full recovery copy.
       if (flags.json) {
-        out(flags, { file, values });
+        const masked = {};
+        for (const [name, value] of Object.entries(values)) {
+          masked[name] = isEnvKeyVar(name) ? '<redacted>' : value;
+        }
+        out(flags, { file, values: masked });
       } else {
-        for (const [name, value] of Object.entries(values)) process.stdout.write(`${name}=${value}\n`);
+        for (const [name, value] of Object.entries(values)) {
+          process.stdout.write(`${name}=${isEnvKeyVar(name) ? '<redacted>' : value}\n`);
+        }
       }
       return 0;
     }
@@ -379,13 +406,22 @@ async function runEnvCommand({ flags, positional }) {
     }
 
     case 'import-key': {
-      const privateInput =
-        flags['private-key'] || positional[0] || process.env.PCB_ENV_PRIVATE_KEY || '';
+      const privateInput = flags['private-key'] || positional[0] || '';
       const publicInput = flags['public-key'] || positional[1] || '';
       if (!privateInput && !publicInput) {
         throw new AppError(
-          'import-key needs --private-key <value> (or PCB_ENV_PRIVATE_KEY) or --public-key <value>',
+          'import-key needs --private-key <value> or --public-key <value>',
           { status: 400, code: 'bad_request' },
+        );
+      }
+      const keyPath = flags['key-file'] || defaultEnvKeyPath(file);
+      // Overwriting an existing key file silently makes every existing
+      // enc:v1: token undecryptable. Require --force and say why.
+      if (existsSync(keyPath) && !flags.force) {
+        throw new AppError(
+          `A key file already exists at ${keyPath}. Replacing it makes the current ` +
+            'enc:v1: values undecryptable. Pass --force if you are sure.',
+          { status: 400, code: 'env_key_exists' },
         );
       }
       const result = writeEnvKeyFile({
@@ -393,7 +429,7 @@ async function runEnvCommand({ flags, positional }) {
         keyFile: flags['key-file'],
         privateKey: privateInput || null,
         publicKey: publicInput || null,
-        force: true,
+        force: Boolean(flags.force),
       });
       out(
         flags,
@@ -415,11 +451,13 @@ async function runEnvCommand({ flags, positional }) {
     }
 
     case 'watch': {
-      const existing = ensureKeyForFile(flags, file, { create: true });
+      // Create the key if it is missing, then let the manager resolve it on
+      // every read so a rotated key is picked up too.
+      ensureKeyForFile(flags, file, { create: true });
       const manager = new EnvManager({
         path: file,
         env: process.env,
-        envKey: existing,
+        keyFile: flags['key-file'],
         watch: true,
         autoEncrypt: true,
         encryptPlaintext: true,
@@ -514,24 +552,27 @@ async function main() {
     });
 
     // Live reload: when the .env file changes, re-read and decrypt it, then
-    // push the new values into the running client/store/server. A bad edit is
-    // logged and the old configuration stays in effect.
+    // push the new values into the running client/store/server. Validation
+    // failure throws so EnvManager rolls the environment back: a bad edit must
+    // leave the previous configuration fully in effect.
     if (dotenv.manager) {
       dotenv.manager.onChange(() => {
+        let nextConfig;
         try {
-          const nextConfig = loadConfig(process.env, { requireCredentials: !needsNoCredentials });
-          app.applyConfig(nextConfig);
-          logger.info('Configuration reloaded from env file', {
-            backupFolder: nextConfig.backupFolder,
-            encryption: nextConfig.encryption.enabled,
-            apiHost: nextConfig.apiHost,
-          });
+          nextConfig = loadConfig(process.env, { requireCredentials: !needsNoCredentials });
         } catch (err) {
           logger.error('Reloaded env file did not validate; keeping previous configuration', {
             error: err?.message ?? String(err),
             code: err?.code,
           });
+          throw err;
         }
+        app.applyConfig(nextConfig);
+        logger.info('Configuration reloaded from env file', {
+          backupFolder: nextConfig.backupFolder,
+          encryption: nextConfig.encryption.enabled,
+          apiHost: nextConfig.apiHost,
+        });
       });
       dotenv.manager.startWatching();
     }
@@ -771,6 +812,7 @@ async function main() {
       });
       const payload = {
         auth: result.auth,
+        authParam: 'auth',
         apiHost: config.apiHost,
         location: config.location,
       };
@@ -781,6 +823,7 @@ async function main() {
           'Authorization complete. Add these to your environment:',
           '',
           `PCLOUD_AUTH=${result.auth}`,
+          'PCLOUD_AUTH_PARAM=auth',
           `PCLOUD_API_HOST=${config.apiHost}`,
           `PCLOUD_LOCATION=${config.location}`,
         ].join('\n'),

@@ -172,6 +172,15 @@ test('a query string never reaches the stored error message', () => {
   assert.match(snap.upstream.lastError.message, /redacted/);
 });
 
+test('a credential in an error message without a query string is redacted too', () => {
+  // Login credentials travel in a form body, so an upstream or fetch error
+  // echoing them has no '?'. /health is unauthenticated and must not leak them.
+  const monitor = new HealthMonitor();
+  monitor.recordFailure(new Error('login failed password=SUPERSECRET user=me'), 'login');
+  const snap = monitor.snapshot();
+  assert.doesNotMatch(JSON.stringify(snap), /SUPERSECRET/);
+});
+
 test('redact leaves text without a query string untouched', () => {
   const monitor = new HealthMonitor();
   monitor.recordFailure(new Error('connection refused'), 'getfilelink');

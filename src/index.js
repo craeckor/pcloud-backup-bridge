@@ -19,6 +19,7 @@ export function createApp({ config = loadConfig(), logger, fetchImpl } = {}) {
   const client = new PCloudClient({
     apiHost: config.scheme ? `${config.scheme}://${config.apiHost}` : config.apiHost,
     auth: config.auth,
+    authParam: config.authParam,
     username: config.username,
     password: config.password,
     tfaSecret: config.tfaSecret,
@@ -69,9 +70,11 @@ export function createApp({ config = loadConfig(), logger, fetchImpl } = {}) {
       apiHost: previous.scheme ? `${previous.scheme}://${previous.apiHost}` : previous.apiHost,
       scheme: previous.scheme,
       auth: previous.auth,
+      authParam: previous.authParam,
       username: previous.username,
       password: previous.password,
       tfaSecret: previous.tfaSecret,
+      retries: previous.upload?.retries ?? 3,
     });
     store.updateConfig({
       backupFolder: previous.backupFolder,
@@ -79,6 +82,7 @@ export function createApp({ config = loadConfig(), logger, fetchImpl } = {}) {
       chunkSize: previous.upload.chunkSize,
       metadataConcurrency: previous.metadataConcurrency ?? 8,
       folderCacheSize: previous.cache?.folderEntries ?? 2048,
+      metadataCacheEntries: previous.cache?.metadataEntries ?? 5000,
     });
     health.updateConfig({ staleAfterMs: previous.health?.staleAfterMs ?? 15 * 60_000 });
     log.updateConfig?.({ level: previous.log?.level, format: previous.log?.format });

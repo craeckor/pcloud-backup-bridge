@@ -27,14 +27,23 @@ export function createBridgeServer({ store, config, logger, health, getApiToken 
 
   // Bound the number of requests in flight. Each upload/download holds stream
   // buffers, so an unbounded queue would let a burst of clients exhaust RAM.
-  const maxConcurrent = config.server.maxConcurrentRequests || 32;
+  // Read from config per request so a live .env reload applies the new cap.
+  const maxConcurrentLimit = () => config.server.maxConcurrentRequests || 32;
   let active = 0;
 
   const server = createServer(async (req, res) => {
     const started = process.hrtime.bigint();
     let url;
     try {
-      url = new URL(req.url, `http://${req.headers.host || 'localhost'}`);
+      // Parse against a fixed base and ignore the Host header: an
+      // absolute-form target (`GET http://evil/api/v1/backups`) or a hostile
+      // Host must not influence which path the router matches. Requests with
+      // an authority are refused outright rather than re-interpreted.
+      if (/^[a-z][a-z0-9+.-]*:\/\//i.test(req.url) || req.url.startsWith('//')) {
+        sendJson(res, 400, { error: { code: 'bad_request', message: 'Malformed request URL' } });
+        return;
+      }
+      url = new URL(req.url, 'http://localhost');
     } catch {
       sendJson(res, 400, { error: { code: 'bad_request', message: 'Malformed request URL' } });
       return;
@@ -65,6 +74,7 @@ export function createBridgeServer({ store, config, logger, health, getApiToken 
       return;
     }
 
+    const maxConcurrent = maxConcurrentLimit();
     if (active >= maxConcurrent) {
       res.setHeader('Retry-After', '1');
       sendJson(res, 503, {

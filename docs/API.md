@@ -60,14 +60,14 @@ Reads configuration from an env object (default `process.env`) and validates it.
 Throws `AppError` with `code: 'invalid_config'`.
 
 `requireCredentials: false` skips the "some pCloud credential must exist" check.
-Only `login` and `login-manual` use it, because they exist to *obtain* a
-credential.
+Only `login`, `login-manual` and `login-password` use it, because they exist to
+*obtain* a credential.
 
 Returns a frozen-shape object:
 
 ```
 {
-  apiHost, scheme, location,
+  apiHost, scheme, location, authParam,
   auth, username, password, appKey, appSecret,
   backupFolder,
   encryption: { enabled, key, passphrase, scrypt: { N, r, p } },
@@ -190,9 +190,10 @@ Convenience wrappers for Buffers. `decryptBuffer` returns
 
 ## src/pcloud/client.js
 
-### `new PCloudClient({ apiHost, auth?, username?, password?, logger?, fetchImpl?, retryBaseDelayMs?, health? })`
+### `new PCloudClient({ apiHost, auth?, authParam?, username?, password?, tfaSecret?, logger?, fetchImpl?, retryBaseDelayMs?, retries?, health? })`
 
-**`_tokenParam`**: if `auth` is given it is an OAuth token → `access_token=`.
+**`_tokenParam`**: if `auth` is given it is an OAuth token → `access_token=`,
+unless `authParam` (`PCLOUD_AUTH_PARAM`) says `auth`.
 Otherwise the client logs in with user/password via `POST /login` and switches
 to `auth=`. Credentials travel in the form-encoded body, never the query
 string; they are never sent on later calls and are redacted from any transport
@@ -219,14 +220,15 @@ the query string. The download host returned by `getfilelink` must be a
 
 `retryBaseDelayMs` (default 500) makes retry tests deterministic.
 
-### `call(method, params?, { auth?, retries?, timeoutMs? }) → Promise<payload>`
+### `call(method, params?, { auth?, retries?, timeoutMs?, redactParams? }) → Promise<payload>`
 
 GETs `/{method}?{params}` and returns the parsed JSON when `result === 0`.
 
-- Retries network errors, HTTP 5xx and result `4000` (rate limit), backing off
-  `min(base * 2^(n-1), 8000)`.
-- **Never retries** `pcloud_auth_failed` — retrying an expired token only delays
-  the real error.
+- Retries transport errors and the transient pCloud result classes: `4000`
+  (rate limit), `5xxx` (server) and `19xx` (transient sync), backing off
+  `min(base * 2^(n-1), 8000)` with equal jitter.
+- **Never retries** `pcloud_auth_failed` or a `2xxx`/`3xxx` result — a rejected
+  credential or an invalid operation only gets slower by retrying.
 - Records success/failure on `health`.
 
 ### Thin wrappers
@@ -316,7 +318,9 @@ opaquely.
 
 ### `exchangeCode({ clientId, clientSecret, code, apiHost? })`
 
-Posts the code to `https://{apiHost}/oauth2_token`. `apiHost` is a *trusted*,
+Calls `https://{apiHost}/oauth2_token` with `client_id`, `client_secret` and
+`code` in the query string (a GET, matching what the live endpoint accepts).
+`apiHost` is a *trusted*,
 caller-supplied value (normally `config.apiHost`, from `PCLOUD_API_HOST`); it is
 honoured verbatim apart from stripping a scheme. Anything that originates from
 the OAuth redirect must be passed through `normaliseApiHost()` first, which
@@ -537,21 +541,27 @@ rotated `BRIDGE_API_TOKEN` takes effect without a restart.
   Scheme is X25519 ECIES + HKDF-SHA256 + AES-256-GCM with a fresh ephemeral key
   and random nonce per value; the payload is `ephemeralPublic(32) ‖ nonce(12) ‖
   tag(16) ‖ ciphertext`, versioned by the `enc:v1:` prefix.
-- **`src/env/parse.js`** — `parseDotEnv(text)` (unchanged contract),
+- **`src/env/parse.js`** — `parseDotEnv(text)` (unchanged contract, minus
+  `__proto__`/`constructor`/`prototype`, which are dropped at the parse boundary;
+  a malformed unclosed-quote line still yields its raw value),
   `parseEnvDocument(text)` / `serializeEnvDocument(doc)` / `rewriteEnvText(text,
   transform)` (line-preserving rewrite of assignment values), `parseEnvValue`,
-  `formatEnvValue`.
+  `formatEnvValue`, `isSafeEnvKey(name)`.
 - **`src/env/vault.js`** — key resolution and file conversion:
   `resolveEnvKey({ envFile, env, keyFile })` (env vars → `--key-file` →
-  `PCB_ENV_KEY_FILE` → `.env.key`), `createEnvKeyFile`, `readEnvKeyFile`,
+  `PCB_ENV_KEY_FILE` → `.env.key` → an inline `PCB_ENV_*` pair in the file),
+  `createEnvKeyFile`, `readEnvKeyFile`,
   `writeEnvKeyFile`, `encryptEnvText`, `decryptEnvText`, `decryptEnvValues`,
   `listPlaintextKeys`, `hasEncryptedValues`. `PCB_ENV_*` key variables are never
   encrypted. A mismatched key pair throws `env_key_mismatch`.
 - **`src/env/manager.js`** — `EnvManager({ path, env, watch, autoEncrypt,
   encryptPlaintext, keyFile, logger })`: `load()`, `reload()`, `onChange(fn)`,
   `startWatching()`, `setValue(key, value)`, `close()`. `applyEnvValues(merged,
-  { env, managed, fixed })` implements the layering rules: real env vars win;
-  managed values update on reload; keys removed from the file are unset.
+  { env, managed, fixed })` implements the layering rules: real env vars win
+  (a whitespace-only value counts as unset); managed values update on reload;
+  keys removed from the file are unset. If a change listener throws, `reload()`
+  restores the environment and its snapshots and rethrows — a rejected reload
+  never leaves `process.env` half-applied.
   Encrypted values in the process environment are decrypted before the snapshot.
   Plaintext values are re-encrypted in place only when the file already contains
   encrypted values (or `encryptPlaintext` is set, as `serve`/`env watch` do) and
@@ -575,7 +585,7 @@ Helpers: `badRequest`, `unauthorized`, `forbidden`, `notFound`, `conflict`,
 `fromPCloud(payload, method)` maps pCloud result codes. **`1000`, `2000` and
 `2094` all mean the upstream credential was rejected** → `pcloud_auth_failed`,
 status 502, not retried. Others: `2003`→403, `2005`/`2009`→404, `2004`→409,
-`2008`→507, `4000`→429.
+`2008`→507, `4000`→429, `1xxx`/`2xxx`→400, `3xxx`→502.
 
 ### `src/util/health.js`
 
@@ -611,8 +621,10 @@ regexes, which backtrack quadratically on long unmatched inputs.
 `EnvManager` change listener that calls `loadConfig(process.env)`, then
 `applyConfig()`; that pushes the new values into `PCloudClient.updateConfig`,
 `BackupStore.updateConfig`, `HealthMonitor.updateConfig`, `Logger.updateConfig`,
-and the auth getter (`BRIDGE_API_TOKEN` is read per request). A reload that
-fails validation is logged and the previous configuration stays active.
+and the auth getter (`BRIDGE_API_TOKEN` is read per request), and the server
+reads the concurrency cap per request. A reload that fails validation throws;
+`EnvManager.reload()` rolls the environment back and the previous configuration
+stays active.
 
 `BackupStore.updateConfig` drops the metadata cache and parent-folder map when
 the backup folder or encryption key changes, so cached headers from the previous
@@ -645,7 +657,7 @@ Global flags: `--json`, `--env <path>`, `--key-file <path>`, `--no-progress`,
 1. `keygen` and `help` return **before** `.env` loading and config validation, so
    they work on a bare machine.
 2. `.env` is loaded (real env vars win).
-3. `loadConfig(..., { requireCredentials: !(login|login-manual) })`.
+3. `loadConfig(..., { requireCredentials: !(login|login-manual|login-password) })`.
 4. `serve` starts listening and installs SIGINT/SIGTERM handlers.
 5. Everything else builds the app and switches on the command.
 

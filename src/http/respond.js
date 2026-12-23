@@ -27,6 +27,12 @@ export async function readBody(req, { limit = 1024 * 1024, stallTimeoutMs = 120_
       arm();
       total += chunk.length;
       if (limit > 0 && total > limit) {
+        // Stop reading but do not destroy the socket yet: the caller still has
+        // to write the 413 JSON response on it. `sendError` sends
+        // `Connection: close` for 413, so the server closes the connection
+        // once the response is flushed and a client that keeps sending cannot
+        // hold the socket open.
+        req.pause();
         throw payloadTooLarge(`Request body exceeds ${limit} bytes`);
       }
       chunks.push(chunk);
@@ -36,7 +42,9 @@ export async function readBody(req, { limit = 1024 * 1024, stallTimeoutMs = 120_
   } finally {
     clear();
   }
-  return Buffer.concat(chunks);
+  const body = Buffer.concat(chunks);
+  chunks.length = 0;
+  return body;
 }
 
 /** Reads and parses a JSON body. Returns {} for empty bodies. */

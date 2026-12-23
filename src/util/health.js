@@ -26,7 +26,19 @@ export function redact(text) {
     parts.push(String(value));
   };
   walk(text, 0);
-  return parts.join(': ').replace(/\?[^\s]*/g, '?<redacted>');
+  return (
+    parts
+      .join(': ')
+      // Drop a query string entirely: it can carry access_token / auth.
+      .replace(/\?[^\s]*/g, '?<redacted>')
+      // Login credentials travel in a form body, but an upstream error message
+      // or a fetch error echoing the body would not have a '?'. Strip any
+      // credential-shaped key=value anywhere in the text.
+      .replace(
+        /\b(password|passwd|username|access_token|client_secret|auth|token|code)=([^\s&]+)/gi,
+        '$1=<redacted>',
+      )
+  );
 }
 
 /**

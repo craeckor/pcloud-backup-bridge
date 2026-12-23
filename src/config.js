@@ -144,6 +144,18 @@ export function loadConfig(env = process.env, { requireCredentials = true } = {}
   }
 
   const auth = env.PCLOUD_AUTH || env.PCLOUD_ACCESS_TOKEN || '';
+  // pCloud has two token parameters that are not interchangeable: OAuth
+  // bearer tokens go in `access_token`, session tokens (from /login,
+  // /tfa_login or getauth) go in `auth`. PCLOUD_AUTH is documented as an
+  // OAuth token; a session token pasted there needs PCLOUD_AUTH_PARAM=auth
+  // (the `login-password` command prints exactly that line).
+  const authParamRaw = String(env.PCLOUD_AUTH_PARAM || '').trim().toLowerCase();
+  if (authParamRaw && authParamRaw !== 'auth' && authParamRaw !== 'access_token') {
+    throw new AppError('PCLOUD_AUTH_PARAM must be "auth" or "access_token"', {
+      status: 500,
+      code: 'invalid_config',
+    });
+  }
   const username = env.PCLOUD_USERNAME || '';
   const password = env.PCLOUD_PASSWORD || '';
   // Base32 TOTP secret (or the whole otpauth:// URI) for accounts with 2FA.
@@ -160,6 +172,7 @@ export function loadConfig(env = process.env, { requireCredentials = true } = {}
     scheme,
     location: location || (apiHost.startsWith('eapi') ? 'eu' : 'us'),
     auth,
+    authParam: authParamRaw || (auth ? 'access_token' : 'auth'),
     username,
     password,
     tfaSecret,
@@ -184,7 +197,7 @@ export function loadConfig(env = process.env, { requireCredentials = true } = {}
       apiToken: env.BRIDGE_API_TOKEN || '',
       maxUploadBytes: int(env.BRIDGE_MAX_UPLOAD_BYTES, 0),
       requestTimeoutMs: int(env.BRIDGE_REQUEST_TIMEOUT_MS, 0),
-          uploadStallTimeoutMs: int(env.BRIDGE_UPLOAD_STALL_TIMEOUT_MS, 120_000),
+      uploadStallTimeoutMs: int(env.BRIDGE_UPLOAD_STALL_TIMEOUT_MS, 120_000),
       maxConcurrentRequests: int(env.BRIDGE_MAX_CONCURRENT_REQUESTS, 32),
     },
     cache: {

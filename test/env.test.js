@@ -324,6 +324,96 @@ test('parsed documents keep comments, export prefixes and spacing on rewrite', (
   assert.equal(text, '# top\n  export FOO=new # note\n');
 });
 
+test('a quoted value with an attached comment is rewritten safely', () => {
+  const { publicKey, privateKey } = generateEnvKey();
+  const source = 'B="q v"#note\n';
+  const { text } = encryptEnvText(source, publicKey);
+  assert.match(text, /^B=enc:v1:[A-Za-z0-9_-]+ #note\n$/);
+  assert.equal(decryptEnvText(text, privateKey), 'B="q v" #note\n'.replace('B=', 'B='));
+  assert.equal(parseDotEnv(text).B.startsWith(ENV_VALUE_PREFIX), true);
+});
+
+test('dangerous keys in a .env file never reach the environment', () => {
+  const parsed = parseDotEnv('__proto__=x\nconstructor=y\nprototype=z\nSAFE=ok\n');
+  assert.equal(Object.prototype.hasOwnProperty.call(parsed, '__proto__'), false);
+  assert.equal(parsed.SAFE, 'ok');
+  assert.equal(({}).x, undefined);
+
+  const env = {};
+  const merged = new Map([
+    ['__proto__', 'polluted'],
+    ['SAFE', 'ok'],
+  ]);
+  applyEnvValues(merged, { env, managed: new Set() });
+  assert.equal(({}).polluted, undefined);
+  assert.equal(env.SAFE, 'ok');
+});
+
+test('an invalid reload leaves the environment and snapshots untouched', async () => {
+  const dir = tempDir();
+  try {
+    const file = join(dir, '.env');
+    const { publicKey, privateKey } = generateEnvKey();
+    writeFileSync(file, `PCLOUD_AUTH=${encryptEnvValue('first', publicKey)}\n`);
+    const env = { PCB_ENV_PRIVATE_KEY: privateKey };
+    const manager = new EnvManager({ path: file, env, encryptPlaintext: false });
+    manager.load();
+    assert.equal(env.PCLOUD_AUTH, 'first');
+
+    manager.onChange(() => {
+      throw new Error('rejected');
+    });
+    writeFileSync(file, `PCLOUD_AUTH=${encryptEnvValue('second', publicKey)}\n`);
+    assert.throws(() => manager.reload(), /rejected/);
+    assert.equal(env.PCLOUD_AUTH, 'first', 'the rejected value must not stay applied');
+
+    // The next reload with a valid listener must still see the change.
+    manager.close();
+    const manager2 = new EnvManager({ path: file, env: { PCB_ENV_PRIVATE_KEY: privateKey }, encryptPlaintext: false });
+    manager2.load();
+    assert.equal(manager2.env.PCLOUD_AUTH, 'second');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('a rotated inline key pair is honoured on reload', () => {
+  const dir = tempDir();
+  try {
+    const file = join(dir, '.env');
+    const first = generateEnvKey();
+    const second = generateEnvKey();
+    const write = (key, value) =>
+      writeFileSync(
+        file,
+        [
+          `PCB_ENV_PUBLIC_KEY=${key.publicKey}`,
+          `PCB_ENV_PRIVATE_KEY=${key.privateKey}`,
+          `PCLOUD_AUTH=${encryptEnvValue(value, key.publicKey)}`,
+        ].join('\n'),
+      );
+    write(first, 'secret-a');
+    const env = {};
+    const manager = new EnvManager({ path: file, env, encryptPlaintext: false });
+    manager.load();
+    assert.equal(env.PCLOUD_AUTH, 'secret-a');
+    write(second, 'secret-b');
+    manager.reload();
+    assert.equal(env.PCLOUD_AUTH, 'secret-b');
+    manager.close();
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('a whitespace-only real env value is unset, not an override', () => {
+  const merged = new Map([['PCLOUD_AUTH', 'file-token']]);
+  const env = { PCLOUD_AUTH: '   ' };
+  const managed = new Set();
+  applyEnvValues(merged, { env, managed });
+  assert.equal(env.PCLOUD_AUTH, 'file-token');
+});
+
 test('encrypted values survive an .env file written by the CLI encryptor', () => {
   const dir = tempDir();
   try {
