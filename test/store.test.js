@@ -873,6 +873,25 @@ test('expired OAuth token (2094) is reported as an upstream auth failure', async
   }
 });
 
+test('revoked OAuth token (2095) is reported as an upstream auth failure', async () => {
+  const { mock } = await setup();
+  try {
+    // Live pCloud answers a revoked application token with 2095, not 2094.
+    mock.failNext = { method: 'listfolder', result: 2095, times: 1 };
+    const bad = new PCloudClient({ apiHost: `http://${mock.host}`, auth: 'revoked', logger: silentLogger });
+    await assert.rejects(
+      () => bad.call('listfolder', { folderid: 0 }),
+      (err) => {
+        assert.equal(err.code, 'pcloud_auth_failed');
+        assert.equal(err.details.result, 2095);
+        return true;
+      },
+    );
+  } finally {
+    await mock.close();
+  }
+});
+
 test('OAuth tokens are sent as access_token, not auth', async () => {
   const { mock, client } = await setup();
   try {

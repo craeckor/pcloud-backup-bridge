@@ -582,8 +582,8 @@ rotated `BRIDGE_API_TOKEN` takes effect without a restart.
 Helpers: `badRequest`, `unauthorized`, `forbidden`, `notFound`, `conflict`,
 `payloadTooLarge`, `upstreamError`, `notImplemented`.
 
-`fromPCloud(payload, method)` maps pCloud result codes. **`1000`, `2000` and
-`2094` all mean the upstream credential was rejected** → `pcloud_auth_failed`,
+`fromPCloud(payload, method)` maps pCloud result codes. **`1000`, `2000`, `2094`
+and `2095` all mean the upstream credential was rejected** → `pcloud_auth_failed`,
 status 502, not retried. Others: `2003`→403, `2005`/`2009`→404, `2004`→409,
 `2008`→507, `4000`→429, `1xxx`/`2xxx`→400, `3xxx`→502.
 

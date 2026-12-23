@@ -217,6 +217,23 @@ test('a session token can be sent as auth= instead of access_token=', async () =
   }
 });
 
+test('a concatenated JSON login response is still parsed', async () => {
+  // pCloud once answered /tfa_login with an error object immediately followed
+  // by the successful payload, which JSON.parse rejects. The login must still
+  // succeed from the concatenated body.
+  const body = '{\n\t"result": 5000,\n\t"error": "Internal error."\n}{\n\t"result": 0,\n\t"auth": "abc"\n}';
+  const client = new PCloudClient({
+    apiHost: 'api.pcloud.com',
+    username: 'u',
+    password: 'p',
+    logger: silentLogger,
+    fetchImpl: async () => new Response(body, { status: 200 }),
+  });
+  const result = await client._postLogin('tfa_login', { token: 't', code: '1' });
+  assert.equal(result.result, 0);
+  assert.equal(result.auth, 'abc');
+});
+
 test('a non-transient pCloud result is not retried', async () => {
   const mock = await new MockPCloud().listen();
   const client = new PCloudClient({

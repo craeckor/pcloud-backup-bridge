@@ -283,6 +283,14 @@ export function formatEnvValue(value) {
     }
   }
   if (safe) return text;
+  // Docker Compose expands `$VAR` / `$$` inside unquoted and double-quoted
+  // env_file values but leaves single-quoted values alone. A password
+  // containing `$` written as "..." loses those characters when the file is
+  // consumed by Compose (and emits "variable is not set" warnings). Our own
+  // parser and Node's --env-file also treat single quotes literally.
+  if (text.includes('$') && !/['\r\n\x00-\x1f\x7f]/.test(text)) {
+    return `'${text}'`;
+  }
   const escaped = text
     .split('\\')
     .join('\\\\')

@@ -333,6 +333,20 @@ test('a quoted value with an attached comment is rewritten safely', () => {
   assert.equal(parseDotEnv(text).B.startsWith(ENV_VALUE_PREFIX), true);
 });
 
+test('a value containing $ is written single-quoted so Compose cannot interpolate it', () => {
+  const { publicKey, privateKey } = generateEnvKey();
+  const { text } = encryptEnvText('SECRET=plain\n', publicKey);
+  const decrypted = decryptEnvText(text, privateKey);
+  assert.equal(decrypted, 'SECRET=plain\n');
+
+  // Round-trip a password that mixes shell/Compose metacharacters.
+  const password = 't*XHo&#Jd!g@!RciVZ3$7h$E4Ydqst$Ye7#8fiR#8^okjdZC7Pq9M&b8qjT2DzkC';
+  const { text: enc2 } = encryptEnvText(`PCLOUD_PASSWORD=${password}\n`, publicKey);
+  const back = decryptEnvText(enc2, privateKey);
+  assert.equal(back, `PCLOUD_PASSWORD='${password}'\n`);
+  assert.equal(parseDotEnv(back).PCLOUD_PASSWORD, password);
+});
+
 test('dangerous keys in a .env file never reach the environment', () => {
   const parsed = parseDotEnv('__proto__=x\nconstructor=y\nprototype=z\nSAFE=ok\n');
   assert.equal(Object.prototype.hasOwnProperty.call(parsed, '__proto__'), false);

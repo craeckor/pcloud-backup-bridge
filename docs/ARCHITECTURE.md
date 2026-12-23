@@ -338,7 +338,7 @@ stable machine `code`, and optional `details`.
   `upstreamError` 502.
 - **pCloud failures** are mapped by `fromPCloud(payload, method)` from
   `{ result, error }`. Most become `pcloud_<code>` with a translated status.
-- **Credential rejection is special.** Results `1000`, `2000` and `2094` all mean
+- **Credential rejection is special.** Results `1000`, `2000`, `2094` and `2095` all mean
   *the upstream pCloud credential was rejected*, which is a different problem
   from a bad bridge token. They map to `pcloud_auth_failed`, and the client does
   **not** retry them — retrying an expired token only burns rate limit and delays

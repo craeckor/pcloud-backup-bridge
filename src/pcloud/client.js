@@ -32,6 +32,58 @@ const DEFAULT_TIMEOUT_MS = 120_000;
 const UPLOAD_TIMEOUT_MS = 0; // uploads may legitimately take a long time
 
 /**
+ * Parses a pCloud JSON response body.
+ *
+ * pCloud occasionally sends two JSON objects concatenated (an internal error
+ * followed by the successful payload), which `JSON.parse` rejects as non-JSON.
+ * Fall back to scanning balanced objects and prefer a `result: 0` payload.
+ */
+function parseJsonPayload(text) {
+  try {
+    return JSON.parse(text);
+  } catch {
+    // Fall through to the multi-object scanner.
+  }
+  const objects = [];
+  let cursor = 0;
+  while (cursor < text.length) {
+    const start = text.indexOf('{', cursor);
+    if (start === -1) break;
+    let depth = 0;
+    let inString = false;
+    let escaped = false;
+    let end = -1;
+    for (let i = start; i < text.length; i += 1) {
+      const ch = text[i];
+      if (inString) {
+        if (escaped) escaped = false;
+        else if (ch === '\\') escaped = true;
+        else if (ch === '"') inString = false;
+        continue;
+      }
+      if (ch === '"') inString = true;
+      else if (ch === '{') depth += 1;
+      else if (ch === '}') {
+        depth -= 1;
+        if (depth === 0) {
+          end = i;
+          break;
+        }
+      }
+    }
+    if (end === -1) break;
+    try {
+      objects.push(JSON.parse(text.slice(start, end + 1)));
+    } catch {
+      // Ignore a malformed fragment and keep scanning.
+    }
+    cursor = end + 1;
+  }
+  if (objects.length === 0) return null;
+  return objects.find((obj) => Number(obj?.result) === 0) ?? objects[objects.length - 1];
+}
+
+/**
  * Thin, dependency-free client for the pCloud HTTP/JSON API.
  *
  * Auth precedence: bearer token (PCLOUD_AUTH) > username/password.
@@ -194,10 +246,8 @@ export class PCloudClient {
       throw upstreamError(`pCloud ${method} request failed: ${redactMessage(err, true)}`, { method });
     }
     const text = await res.text();
-    let payload;
-    try {
-      payload = JSON.parse(text);
-    } catch {
+    const payload = parseJsonPayload(text);
+    if (!payload) {
       throw upstreamError(`pCloud returned non-JSON response for ${method}`, {
         status: res.status,
         body: redactDetails(text.slice(0, 500)),
@@ -331,7 +381,7 @@ export class PCloudClient {
           details: { method: 'tfa_login', result: second.result, upstream: true },
         },
       );
-    } else if (second.result === 2000 || second.result === 2094 || second.result === 1000) {
+    } else if (second.result === 2000 || second.result === 2094 || second.result === 2095 || second.result === 1000) {
       err = fromPCloud(second, 'tfa_login');
     } else if (second.result >= 5000) {
       // A server-side failure is not an invalid code; retrying the code would
@@ -425,10 +475,8 @@ export class PCloudClient {
           signal: timeoutMs ? AbortSignal.timeout(timeoutMs) : undefined,
         });
         const text = await res.text();
-        let payload;
-        try {
-          payload = JSON.parse(text);
-        } catch {
+        const payload = parseJsonPayload(text);
+        if (!payload) {
           throw upstreamError(`pCloud returned non-JSON response for ${method}`, {
             status: res.status,
             body: redactDetails(text.slice(0, 500)),

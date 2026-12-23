@@ -54,6 +54,13 @@ A missing `.env` is not an error. The parser handles `KEY=value`,
 `export KEY=value`, `#` comments, blank lines, and single- or double-quoted
 values (double quotes understand `\n`, `\r`, `\t`, `\\`).
 
+> **Values containing `$` must be single-quoted** when the file is consumed by
+> Docker Compose (`env_file:`) or a shell. Compose expands `$VAR` / `$$` inside
+> unquoted and double-quoted values, so `PCLOUD_PASSWORD=ab$cd` silently loses
+> `$cd` and prints `WARN The "cd" variable is not set`. Single quotes are
+> literal everywhere (Compose, Node's `--env-file`, and this parser);
+> `env decrypt` emits them automatically.
+
 > **Run commands from the project root.** `.env` is resolved relative to the
 > current working directory, not to the script. If you run
 > `node /opt/pcloud-backup/bin/pcloud-backup.js` from `/root`, the file at

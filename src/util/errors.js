@@ -49,6 +49,7 @@ export const notImplemented = (message) =>
  *   1000 - "Log in required."        no credential supplied
  *   2000 - "Log in failed."          legacy `auth` token rejected
  *   2094 - "Invalid 'access_token'." OAuth bearer token rejected/expired
+ *   2095 - "Revoked 'access_token'." token was revoked, re-authorization needed
  */
 export function fromPCloud(payload, method) {
   const code = payload?.result;
@@ -57,7 +58,7 @@ export function fromPCloud(payload, method) {
   // These mean the *upstream* pCloud credential was rejected, which is a
   // different failure from a bad BRIDGE_API_TOKEN. Surface it distinctly so
   // operators do not chase the wrong credential.
-  if (code === 1000 || code === 2000 || code === 2094) {
+  if (code === 1000 || code === 2000 || code === 2094 || code === 2095) {
     const isPasswordLogin = method === 'login' || method === 'tfa_login';
     const hint = isPasswordLogin
       ? 'Check PCLOUD_USERNAME, PCLOUD_PASSWORD and PCLOUD_API_HOST (US vs EU host), then try `pcloud-backup login-password`.'
