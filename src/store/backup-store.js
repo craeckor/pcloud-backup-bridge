@@ -687,13 +687,19 @@ export class BackupStore {
     const url = this.client.downloadUrl(link, fileid);
 
     const controller = new AbortController();
-    const timer = headersTimeoutMs
-      ? setTimeout(() => controller.abort(new Error(`no response within ${headersTimeoutMs}ms`)), headersTimeoutMs)
-      : null;
+    let timer = null;
+    const arm = (message) => {
+      if (timer) clearTimeout(timer);
+      timer = headersTimeoutMs
+        ? setTimeout(() => controller.abort(new Error(message)), headersTimeoutMs)
+        : null;
+    };
+    arm(`no response within ${headersTimeoutMs}ms`);
     let res;
     try {
-      res = await this.client.fetch(url, {
-        method: 'GET',
+      // Redirects are validated against the pCloud host allow-list by
+      // fetchDownload; a plain fetch would follow a hostile Location anywhere.
+      res = await this.client.fetchDownload(url, {
         headers: { Range: `bytes=${start}-${end}` },
         signal: controller.signal,
       });
@@ -709,18 +715,27 @@ export class BackupStore {
     // Read only what we need, then cancel. This applies to 206 too: a buggy
     // proxy or pCloud returning the whole object with a 206 status would
     // otherwise be buffered in full before the `wanted` clamp.
+    //
+    // The headers timer is cleared above, but a stalled body would otherwise
+    // hang this read forever (pCloud sends headers and then stops). Re-arm it
+    // as a progress watchdog: it resets on every chunk and aborts only after
+    // `headersTimeoutMs` of silence, so a slow-but-moving range read (pCloud
+    // ignores Range and we read forward from the start of a 1 GiB object) is
+    // never killed, while a dead socket releases the concurrency slot.
     const reader = res.body.getReader();
     const chunks = [];
     let total = 0;
     const wanted = end - start + 1;
     try {
       while (total < wanted) {
+        arm(`no data for ${headersTimeoutMs}ms while reading object range`);
         const { value, done } = await reader.read();
         if (done) break;
         chunks.push(Buffer.from(value));
         total += value.length;
       }
     } finally {
+      if (timer) clearTimeout(timer);
       await reader.cancel().catch(() => {});
     }
     return Buffer.concat(chunks).subarray(0, wanted);
@@ -845,47 +860,47 @@ export class BackupStore {
     const hash = createHash('sha256');
     let plaintextBytes = 0;
     const started = Date.now();
-    const meter = new Transform({
-      transform(chunk, _enc, cb) {
-        plaintextBytes += chunk.length;
-        if (maxBytes > 0 && plaintextBytes > maxBytes) {
-          cb(payloadTooLarge(`Upload exceeds the configured limit of ${maxBytes} bytes`));
-          return;
-        }
-        hash.update(chunk);
-        if (onProgress) {
-          try {
-            onProgress({
-              phase: 'upload',
-              bytes: plaintextBytes,
-              total: plaintextSize,
-              elapsedMs: Date.now() - started,
-            });
-          } catch {
-            // A broken progress callback must never fail the upload.
-          }
-        }
-        cb(null, chunk);
-      },
-    });
-
-    const metadata = {
-      name: logicalName,
-      createdAt: createdAtIso,
-      source: source || undefined,
-      note: note || undefined,
-      size: plaintextSize,
-    };
-
     let payload;
     let uploadBody;
     let uploadOk = false;
-    this.health?.beginTransfer('upload');
-    // Everything from here on must release the spooled temp copy, including a
-    // synchronous throw from containerSize/encryptStream below. Leaving it
-    // behind keeps a full plaintext copy on disk and, worse, an orphaned read
-    // stream whose 'error' event would crash the process.
+    // Everything after the spool is created must release the temp copy: the
+    // meter setup below can throw too. Leaving it behind keeps a full plaintext
+    // copy on disk and, worse, an orphaned read stream whose 'error' event
+    // would crash the process.
     try {
+      const meter = new Transform({
+        transform(chunk, _enc, cb) {
+          plaintextBytes += chunk.length;
+          if (maxBytes > 0 && plaintextBytes > maxBytes) {
+            cb(payloadTooLarge(`Upload exceeds the configured limit of ${maxBytes} bytes`));
+            return;
+          }
+          hash.update(chunk);
+          if (onProgress) {
+            try {
+              onProgress({
+                phase: 'upload',
+                bytes: plaintextBytes,
+                total: plaintextSize,
+                elapsedMs: Date.now() - started,
+              });
+            } catch {
+              // A broken progress callback must never fail the upload.
+            }
+          }
+          cb(null, chunk);
+        },
+      });
+
+      const metadata = {
+        name: logicalName,
+        createdAt: createdAtIso,
+        source: source || undefined,
+        note: note || undefined,
+        size: plaintextSize,
+      };
+
+      this.health?.beginTransfer('upload');
       let uploadSize;
       // A source stream that errors mid-body must not take the process down.
       // `src.pipe(dest)` does not forward the source's 'error' to the
@@ -1062,6 +1077,13 @@ export class BackupStore {
 
     const { stream } = await this.client.downloadFile(fileid);
     const nodeStream = Readable.fromWeb(stream);
+    // The handler destroys this stream when the client disconnects
+    // (`stream.destroy(new Error('client disconnected'))`). Without a listener
+    // that 'error' event is unhandled and terminates the process — a single
+    // aborted download of an unencrypted object was a remote crash. The
+    // decrypt stream attaches its own error handling; this covers the
+    // pass-through case.
+    nodeStream.on('error', () => {});
 
     if (!this.encryptionEnabled) {
       return {
@@ -1148,9 +1170,21 @@ export class BackupStore {
    * Retention is evaluated per directory so independent backup sets do not
    * evict each other.
    */
-  async planRetention(policy, { prefix = '', includeUnreadable = false } = {}) {
+  async planRetention(policy, { prefix = '', includeUnreadable = false, directory } = {}) {
     assertPolicyNotDestructive(policy);
-    const backups = await this.list({ prefix, recursive: true, withMetadata: true });
+    let backups = await this.list({ prefix, recursive: true, withMetadata: true });
+
+    // `directory` scopes the policy to one exact directory group (including
+    // the root, ''), as opposed to `prefix`, which means "this directory and
+    // every subdirectory". Post-upload pruning needs exact-directory scoping:
+    // an upload at the archive root has `dir === ''`, and passing that as a
+    // prefix meant "the whole archive" — one root-level upload with prune
+    // deleted backups from every unrelated subdirectory.
+    if (directory !== undefined) {
+      const target = directory;
+      const dirOf = (name) => (name.includes('/') ? name.slice(0, name.lastIndexOf('/')) : '');
+      backups = backups.filter((b) => dirOf(b.name) === target);
+    }
 
     // Objects whose header cannot be decrypted are invisible to the policy:
     // they have no usable createdAt, so they cannot be ordered or age-checked.
@@ -1205,9 +1239,9 @@ export class BackupStore {
    * applying it would delete every backup in scope. That is never what an
    * operator means, and it is unrecoverable.
    */
-  async applyRetention(policy, { prefix = '', dryRun = false, includeUnreadable = false } = {}) {
+  async applyRetention(policy, { prefix = '', dryRun = false, includeUnreadable = false, directory } = {}) {
     assertPolicyNotDestructive(policy);
-    const plan = await this.planRetention(policy, { prefix, includeUnreadable });
+    const plan = await this.planRetention(policy, { prefix, includeUnreadable, directory });
     if (dryRun) return { ...plan, dryRun: true, deleted: [] };
 
     const deleted = [];

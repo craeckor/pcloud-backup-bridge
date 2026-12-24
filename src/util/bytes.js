@@ -18,6 +18,10 @@ export function formatBytes(n) {
 // Rejected outright: a name that Windows cannot create, or that would let a
 // log line be forged by embedding a newline.
 const WINDOWS_RESERVED = /^(con|prn|aux|nul|com[1-9]|lpt[1-9])(\..*)?$/i;
+// Characters Windows forbids in a filename. A backup must restore under the
+// same name on every OS, so a name containing one of these is refused at
+// upload rather than failing (or becoming an alternate data stream) on restore.
+const WINDOWS_INVALID_CHARS = /[:*?"<>|]/;
 
 // pCloud tolerates ~900 bytes of path; Windows MAX_PATH (260 chars) is the
 // tighter practical constraint on the other side. These are named so the
@@ -49,6 +53,9 @@ export function normaliseName(name) {
     if (part === '' || part === '.') continue;
     if (WINDOWS_RESERVED.test(part)) {
       throw badRequest(`Backup name segment "${part}" is reserved on Windows`);
+    }
+    if (WINDOWS_INVALID_CHARS.test(part)) {
+      throw badRequest(`Backup name segment "${part}" contains a character Windows cannot store (: * ? " < > |)`);
     }
     parts.push(part);
   }

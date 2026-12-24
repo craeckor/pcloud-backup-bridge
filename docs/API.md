@@ -227,8 +227,9 @@ the query string. The download host returned by `getfilelink` must be a
 
 GETs `/{method}?{params}` and returns the parsed JSON when `result === 0`.
 
-- Retries transport errors and the transient pCloud result classes: `4000`
-  (rate limit), `5xxx` (server) and `19xx` (transient sync), backing off
+- Retries transport errors and the transient pCloud result classes: `4xxx`
+  (server unwilling to process / rate limit), `5xxx` (server) and `19xx`
+  (transient sync), backing off
   `min(base * 2^(n-1), 8000)` with equal jitter.
 - **Never retries** `pcloud_auth_failed` or a `2xxx`/`3xxx` result — a rejected
   credential or an invalid operation only gets slower by retrying.
@@ -285,7 +286,7 @@ files.
 Builds `https://my.pcloud.com/oauth2/authorize?...`. `responseType` defaults to
 `'code'`.
 
-### `runCodeFlow({ clientId, clientSecret, port?, host?, state?, timeoutMs?, onUrl? })`
+### `runCodeFlow({ clientId, clientSecret, port?, host?, state?, timeoutMs?, apiHost?, onUrl? })`
 
 Starts a temporary listener, prints the URL, waits for the redirect, exchanges
 the code. Convenient on a workstation; useless on a remote server.
@@ -294,7 +295,7 @@ Returns `{ accessToken, uid, hostname, locationId }`. The listener closes on
 **every** terminal path (success, error, timeout, state mismatch) and the timeout
 timer is `unref()`'d.
 
-### `runManualCodeFlow({ clientId, clientSecret, redirectUri?, state?, code?, prompt?, onUrl? })`
+### `runManualCodeFlow({ clientId, clientSecret, redirectUri?, state?, code?, prompt?, apiHost?, onUrl? })`
 
 No listener at all. The user registers `http://localhost` as the app's redirect
 URI, approves in their own browser, and pastes the resulting URL back.
@@ -330,8 +331,9 @@ the OAuth redirect must be passed through `normaliseApiHost()` first, which
 allows only `api.pcloud.com` and `eapi.pcloud.com` — that request carries
 `client_secret`, so an unvalidated redirect host is an exfiltration path.
 
-Returns the raw token payload including `access_token`, `uid`, `hostname`,
-`locationid`.
+Returns the raw `oauth2_token` payload: `access_token`, `token_type`, `uid`
+(per docs.pcloud.com/methods/oauth_2.0/oauth2_token.html). `hostname` and
+`locationid` come from the authorize *redirect*, not from this response.
 
 ### `normaliseApiHost(hostname)` *(exported)*
 
@@ -404,9 +406,14 @@ byte count and `sha256: null`.
 `ensureFolder` creates missing path segments via the idempotent
 `createfolderifnotexists` and caches each resolved segment.
 
-### `planRetention(policy, { prefix?, includeUnreadable? })` / `applyRetention(policy, { prefix?, dryRun?, includeUnreadable? })`
+### `planRetention(policy, { prefix?, includeUnreadable?, directory? })` / `applyRetention(policy, { prefix?, dryRun?, includeUnreadable?, directory? })`
 
 See [ARCHITECTURE.md#retention-model](ARCHITECTURE.md#retention-model).
+
+`prefix` means "that directory and every subdirectory". `directory` (used by
+post-upload pruning) narrows the policy to **one exact directory group**,
+including the archive root (`''`). Without it a root-level prune used `prefix:
+''` and applied the policy across every directory in the archive.
 
 `includeUnreadable` also considers objects whose metadata could not be decrypted
 (a corrupt or foreign object in the folder). Without it those are left in place,
@@ -587,8 +594,11 @@ Helpers: `badRequest`, `unauthorized`, `forbidden`, `notFound`, `conflict`,
 
 `fromPCloud(payload, method)` maps pCloud result codes. **`1000`, `2000`, `2094`
 and `2095` all mean the upstream credential was rejected** → `pcloud_auth_failed`,
-status 502, not retried. Others: `2003`→403, `2005`/`2009`→404, `2004`→409,
-`2008`→507, `4000`→429, `1xxx`/`2xxx`→400, `3xxx`→502.
+status 502, not retried (`1000` carries a "no credential accepted" hint rather
+than claiming the token expired). Others: `2003`→403, `2005`/`2009`→404,
+`2004`→409, `2008`→507, `4xxx`→429, `6xxx`/`7xxx`→400 (legitimate non-error /
+user-condition answers per docs.pcloud.com/errors, never retried),
+`1xxx`/`2xxx`→400, `3xxx`→502.
 
 ### `src/util/health.js`
 

@@ -461,35 +461,29 @@ export function decryptStream(source, options = {}) {
       }
     };
 
-    const compact = () => {
-      if (pos === 0) return;
-      if (pos >= buf.length) {
-        buf = Buffer.alloc(0);
-        pos = 0;
-        return;
-      }
-      // Only copy when the dead prefix is worth reclaiming.
-      //
-      // `subarray` is a view, not a copy: it keeps the whole backing
-      // ArrayBuffer alive, including a large chunk the source stream handed
-      // over. That is a transient retention (released at the next
-      // `Buffer.concat` below), not a leak, and a copy here would cost an
-      // extra memcpy of up to `buf.length` on every reclamation — worse for
-      // throughput on multi-GB backups than briefly holding the buffer.
-      if (pos >= 64 * 1024 || pos * 2 >= buf.length) {
-        buf = buf.subarray(pos);
-        pos = 0;
-      }
-    };
-
     const need = async (n) => {
-      while (buf.length - pos < n) {
+      if (buf.length - pos >= n) return true;
+      // Assemble the missing bytes once instead of re-concatenating the whole
+      // partial frame on every source chunk (which was O(n^2): a 8 MiB frame
+      // arriving in 64 KiB chunks copied ~500 MiB for one frame, ~4 GiB per
+      // 1 GiB download). Keep the current remainder as the first piece and
+      // collect the new chunks, concatenating only when enough arrived.
+      const pieces = [];
+      let have = buf.length - pos;
+      if (have > 0) pieces.push(buf.subarray(pos));
+      while (have < n) {
         const { value, done } = await it.next();
-        if (done) return false;
-        compact();
-        buf = buf.length === pos ? value : Buffer.concat([buf.subarray(pos), value]);
-        pos = 0;
+        if (done) {
+          if (pieces.length > 1) buf = Buffer.concat(pieces);
+          else if (pieces.length === 1) buf = pieces[0];
+          pos = 0;
+          return have >= n;
+        }
+        pieces.push(value);
+        have += value.length;
       }
+      buf = pieces.length === 1 ? pieces[0] : Buffer.concat(pieces, have);
+      pos = 0;
       return true;
     };
 

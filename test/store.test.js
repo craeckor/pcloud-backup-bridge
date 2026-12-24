@@ -1397,6 +1397,48 @@ test('retention plan refuses a rule-less policy like apply does', async () => {
   }
 });
 
+test('an OAuth token rejection keeps reporting auth failure on later calls', async () => {
+  // _invalidateAuth used to clear the cached token unconditionally. With an
+  // OAuth token and no username/password the next call then failed inside
+  // token() with invalid_config (500) before any request was sent, hiding the
+  // real pcloud_auth_failed.
+  const mock = await new MockPCloud({ auth: 'good-token' }).listen();
+  try {
+    const client = new PCloudClient({ apiHost: `http://${mock.host}`, auth: 'bad-token', logger: silentLogger });
+    await assert.rejects(() => client.userinfo(), (err) => err.code === 'pcloud_auth_failed');
+    await assert.rejects(
+      () => client.userinfo(),
+      (err) => err.code === 'pcloud_auth_failed',
+      'the second call must still report the upstream credential rejection',
+    );
+    assert.ok(mock.calls.filter((c) => c.method === 'userinfo').length >= 2, 'the second call must still reach pCloud');
+  } finally {
+    await mock.close();
+  }
+});
+
+test('destroying an unencrypted download stream does not crash the process', async () => {
+  // The HTTP handler destroys the download stream when the client disconnects
+  // (`stream.destroy(new Error(...))`). For an unencrypted object there is no
+  // decrypt stream wrapping it, so without an error listener that 'error'
+  // event was unhandled and terminated the whole process: an unauthenticated
+  // client abort was a remote crash.
+  const { mock, store } = await setup({ encryption: false });
+  try {
+    const result = await store.upload({
+      name: 'plain.bin',
+      body: Readable.from([Buffer.from('hello world')]),
+      size: 11,
+    });
+    const { stream } = await store.open(result.id);
+    stream.destroy(new Error('client disconnected'));
+    await new Promise((r) => setTimeout(r, 20));
+    assert.ok(stream.destroyed);
+  } finally {
+    await mock.close();
+  }
+});
+
 test('an unknown-size upload with no configured limit still hits a spool ceiling', async () => {
   // maxBytes=0 means "no Content-Length ceiling", not "write to disk forever".
   // Without the default spool cap, one client could fill the disk.

@@ -36,8 +36,10 @@ that skips the cipher leaks a backup to the provider silently.
 
 The client throws rather than sending a chunked body.
 
-*Why:* pCloud answers chunked uploads with HTTP 501. Hence `containerSize()` and
-`spoolToTemp()` for unknown sizes.
+*Why:* the live pCloud upload endpoint answers chunked uploads with HTTP 501
+(observed against the API; the public docs allow omitting `Content-Length` on a
+multipart POST, so this is an endpoint quirk, not a documented requirement).
+Hence `containerSize()` and `spoolToTemp()` for unknown sizes.
 
 ### 3. OAuth tokens use `access_token=`, legacy tokens use `auth=`
 

@@ -352,9 +352,14 @@ export async function runManualCodeFlow({
 
   const parsed = parseRedirectInput(pasted);
 
-  // A bare code carries no state, which is acceptable for a manual, single-use
-  // flow: the code is short-lived and exchanged exactly once.
-  if (canVerifyState && parsed.state !== null && parsed.state !== expectedState) {
+  // When this invocation printed the URL, the pasted value MUST carry the
+  // matching state. A missing state used to skip the check, so a crafted
+  // redirect URL (`http://localhost/?code=<attacker's code>`, no state) was
+  // exchanged and the attacker's token printed as the operator's credential
+  // (login CSRF / account confusion). A bare code with no state is only
+  // accepted when the code was supplied explicitly (`--code`), where no state
+  // was ever generated.
+  if (canVerifyState && parsed.state !== expectedState) {
     throw new AppError(
       'OAuth state mismatch: the pasted URL was not produced by this login attempt. ' +
         'Start the login again and use the URL printed by this run.',

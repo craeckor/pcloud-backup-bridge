@@ -440,7 +440,22 @@ export class EnvManager {
   reload() {
     const previousSnapshot = new Map(this.lastSnapshot);
     const previousLoaded = new Map(this.lastLoaded);
-    const loadedFiles = this._readAll({ encryptOnLoad: this.autoEncrypt });
+    const rollbackSnapshots = () => {
+      this.lastSnapshot = new Map(previousSnapshot);
+      this.lastLoaded = new Map(previousLoaded);
+    };
+    // `_readOne` mutates lastSnapshot/lastLoaded for each file as it reads. If
+    // a later file throws (a key/decryption failure), those mutations must be
+    // rolled back too: otherwise the watcher believes the first file's new
+    // content was already applied (hash updated) and silently suppresses the
+    // reload once the bad file is fixed.
+    let loadedFiles;
+    try {
+      loadedFiles = this._readAll({ encryptOnLoad: this.autoEncrypt });
+    } catch (err) {
+      rollbackSnapshots();
+      throw err;
+    }
     const nowPaths = new Set(loadedFiles.map((f) => f.path));
     let changed = false;
     for (const file of [...this.lastSnapshot.keys()]) {
@@ -457,11 +472,6 @@ export class EnvManager {
       }
       if (!sameValues(before.values, entry.values)) changed = true;
     }
-
-    const rollbackSnapshots = () => {
-      this.lastSnapshot = new Map(previousSnapshot);
-      this.lastLoaded = new Map(previousLoaded);
-    };
 
     const merged = this._merge(loadedFiles);
     // Remember every environment entry the apply can touch before it does.
@@ -576,8 +586,12 @@ export class EnvManager {
       // key must not leave values decrypted with the previous one, and when
       // `./.env` and `--env <other>` each have their own `.env.key`, checking
       // only the last one missed a rotation next to the first.
+      const envKeyFile = String(this.env.PCB_ENV_KEY_FILE || '').trim();
       const keyChanged = this.files.some((file) => {
-        const keyPath = this.keyFile || defaultEnvKeyPath(file);
+        // Mirror resolveEnvKey's order (--key-file, PCB_ENV_KEY_FILE, then
+        // .env.key next to the file). Missing PCB_ENV_KEY_FILE here meant a
+        // rotation of the configured key file was never noticed.
+        const keyPath = this.keyFile || envKeyFile || defaultEnvKeyPath(file);
         const seen = this.lastKeySignatures.get(keyPath);
         let signature = 'none';
         try {

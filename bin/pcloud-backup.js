@@ -162,7 +162,10 @@ function table(rows, columns) {
 }
 
 function envFileFor(flags, positional) {
-  return resolve(positional[0] || flags.env || process.env.PCB_ENV_FILE || '.env');
+  // An explicit `--env=` (empty) must select ./.env rather than fall through
+  // to PCB_ENV_FILE, otherwise a caller cannot override the env var.
+  const explicit = Object.prototype.hasOwnProperty.call(flags, 'env');
+  return resolve(positional[0] || (explicit ? flags.env || '.env' : process.env.PCB_ENV_FILE || '.env'));
 }
 
 function readTextFile(file) {
@@ -513,7 +516,9 @@ async function main() {
   // `serve` keeps the manager so it can watch for changes and re-apply them
   // without a restart.
   const dotenv = loadDotEnv({
-    path: flags.env || process.env.PCB_ENV_FILE,
+    path: Object.prototype.hasOwnProperty.call(flags, 'env')
+      ? flags.env || undefined
+      : process.env.PCB_ENV_FILE,
     keyFile: flags['key-file'],
     watch: command === 'serve',
     encryptPlaintext: command === 'serve',
@@ -738,9 +743,10 @@ async function main() {
         port: Number(flags.port ?? 53682),
         host: flags.host ?? '127.0.0.1',
         // An operator-configured host (a proxy, or a data-centre host the
-        // redirect did not mention) is trusted. The value from the redirect is
-        // validated separately inside the flow.
-        apiHost: config.apiHost,
+        // redirect did not mention) is trusted. Otherwise leave it unset so
+        // the redirect's `hostname`/`locationid` picks the real data centre:
+        // config.apiHost is only a US fallback when nothing was configured.
+        apiHost: config.apiHostExplicit ? config.apiHost : undefined,
       });
       const payload = {
         accessToken: result.accessToken,
@@ -777,7 +783,9 @@ async function main() {
         redirectUri: flags['redirect-uri'] ?? 'http://localhost',
         code: flags.code,
         prompt: promptLine,
-        apiHost: config.apiHost,
+        // Same rule as `login`: only an explicitly configured host overrides
+        // the hostname/locationid pCloud reports in the redirect.
+        apiHost: config.apiHostExplicit ? config.apiHost : undefined,
       });
       const payload = {
         accessToken: result.accessToken,
@@ -910,7 +918,8 @@ async function main() {
       let pruned = null;
       if (prunePolicy) {
         const dir = name.includes('/') ? name.slice(0, name.lastIndexOf('/')) : '';
-        const applied = await store.applyRetention(prunePolicy, { prefix: dir });
+        // Exact-directory scope: a root-level upload must not prune subtrees.
+        const applied = await store.applyRetention(prunePolicy, { prefix: dir, directory: dir });
         pruned = {
           directory: dir || '/',
           deleted: applied.deleted,

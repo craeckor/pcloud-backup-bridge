@@ -108,7 +108,10 @@ export function parseEnvValue(raw) {
         else if (next === 't') out += '\t';
         else if (next === '\\') out += '\\';
         else if (next === '"') out += '"';
-        else out += next;
+        // Preserve the backslash for an unknown escape: dropping it turned a
+        // Windows path like "c:\data\pass" into "c:datapass" and silently
+        // corrupted a secret that happened to contain `\`.
+        else out += `\\${next}`;
         i += 1;
         continue;
       }
@@ -168,6 +171,18 @@ export function parseEnvDocument(text) {
     const { lead, exportPrefix, key, beforeEq, afterEq, rest } = parsedLine;
     const parsed = parseEnvValue(rest);
     if (!parsed.wellFormed) return { kind: 'other', raw };
+    // `KEY= # comment`: the whitespace after `=` was stripped into `afterEq`,
+    // so parseEnvValue saw `#` at position 0 without the preceding space and
+    // treated the comment text as the value. A rest that starts with `#` after
+    // whitespace is a comment and the value is empty.
+    let value = parsed.value;
+    let suffix = parsed.suffix;
+    let effectiveAfterEq = afterEq;
+    if (afterEq !== '' && rest.startsWith('#')) {
+      value = '';
+      suffix = ` ${rest}`;
+      effectiveAfterEq = '';
+    }
     return {
       kind: 'assignment',
       raw,
@@ -175,9 +190,9 @@ export function parseEnvDocument(text) {
       exportPrefix,
       key,
       beforeEq,
-      afterEq,
-      suffix: parsed.suffix,
-      value: parsed.value,
+      afterEq: effectiveAfterEq,
+      suffix,
+      value,
     };
   });
 
@@ -288,6 +303,12 @@ export function formatEnvValue(value) {
   // containing `$` written as "..." loses those characters when the file is
   // consumed by Compose (and emits "variable is not set" warnings). Our own
   // parser and Node's --env-file also treat single quotes literally.
+  //
+  // A value containing both `$` and `'` cannot be represented portably:
+  // Compose only protects `$` with `\$` inside double quotes, while Node's
+  // --env-file and this parser keep the backslash. Such a value falls through
+  // to the double-quoted form; the bridge itself reads `.env` directly (Docker
+  // mounts the file), so this only affects an external Compose `env_file:`.
   if (text.includes('$') && !/['\r\n\x00-\x1f\x7f]/.test(text)) {
     return `'${text}'`;
   }

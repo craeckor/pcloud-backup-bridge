@@ -347,7 +347,10 @@ stable machine `code`, and optional `details`.
   **not** retry them — retrying an expired token only burns rate limit and delays
   the real error.
 
-Retries apply to network errors, HTTP 5xx and result `4000` (rate limit), with
+Retries apply to network errors, HTTP 5xx and result `19xx` (transient sync),
+`4xxx` (server unwilling to process / rate limit) and `5xxx` (server) — never
+`2xxx`/`3xxx` (bad data / cannot be done) or `6xxx`/`7xxx` (legitimate
+non-error replies per docs.pcloud.com/errors), with
 exponential backoff capped at 8 s. Each delay is jittered: the client waits a
 random time in the upper half of the backoff window rather than the exact
 computed delay. Several bridge replicas, or several concurrent requests inside
@@ -367,7 +370,8 @@ The HTTP layer serialises `AppError.toJSON()` as
 | `userinfo` | `client.userinfo` | account, quota |
 | `login` | `client.loginPassword` | username/password login (result `2297` = 2FA challenge) |
 | `tfa_login` | `client.loginPassword` | exchanges the 2FA challenge `token` + TOTP `code` for a session token |
-| `getapiserver` | `client.getApiServer` | host discovery |
+| `getapiserver` | `client.getApiServer` | available, not called automatically (host comes from `PCLOUD_LOCATION`/`PCLOUD_API_HOST`) |
+| `listtokens` | `token` command | token expiry dates (legacy `auth` tokens only) |
 | `createfolderifnotexists` | `store.ensureFolder` | build the backup tree (idempotent) |
 | `listfolder` | `store.list`, `_findFile`, `/api/v1/folders` | listings |
 | `uploadfile` | `client.uploadFile` | multipart upload |
@@ -383,6 +387,9 @@ The HTTP layer serialises `AppError.toJSON()` as
 verified against the live API, including the 2FA challenge (`2297`) → code
 exchange, and are the only flow that works for 2FA accounts. Do not "correct"
 them to `getauth=1`.
+
+`logout` is only sent as a login parameter (`logout=1`); there is no standalone
+revoke command, because it cannot revoke OAuth tokens.
 
 Not used on the hot path, and why it matters: `listtokens` only accepts legacy
 `auth` tokens, and `logout` does not actually revoke OAuth tokens

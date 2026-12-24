@@ -73,9 +73,18 @@ export class HealthMonitor {
     this.transfers = { uploadsActive: 0, downloadsActive: 0, uploadsFailed: 0, downloadsFailed: 0 };
   }
 
-  /** Applies a reloaded stale window without resetting live counters. */
-  updateConfig({ staleAfterMs } = {}) {
+  /**
+   * Applies a reloaded stale window without resetting live counters.
+   * `credentialsChanged` clears the sticky auth-failure state: after an
+   * operator fixes the credential a live reload should return /health to a
+   * non-error state even before the next upstream call arrives.
+   */
+  updateConfig({ staleAfterMs, credentialsChanged } = {}) {
     if (staleAfterMs !== undefined) this.staleAfterMs = staleAfterMs;
+    if (credentialsChanged) {
+      this.authFailed = false;
+      this.consecutiveFailures = 0;
+    }
   }
 
   recordSuccess(method) {

@@ -270,6 +270,96 @@ test('a transient pCloud result is retried', async () => {
   }
 });
 
+test('6xxx/7xxx pCloud answers are not retried as server errors', async () => {
+  // docs.pcloud.com/errors: 6xxx and 7xxx are legitimate non-error answers
+  // ("action not required"/user conditions), not transient server failures.
+  // `result >= 5000` used to retry them three times and report HTTP 502.
+  const mock = await new MockPCloud().listen();
+  const client = new PCloudClient({
+    apiHost: `http://${mock.host}`,
+    auth: mock.auth,
+    logger: silentLogger,
+    retryBaseDelayMs: 1,
+  });
+  try {
+    mock.failNext = { method: 'userinfo', result: 6000, times: 5 };
+    await assert.rejects(() => client.userinfo(), (err) => err.code === 'pcloud_6000' && err.status === 400);
+    assert.equal(mock.calls.filter((c) => c.method === 'userinfo').length, 1);
+    mock.failNext = { method: 'userinfo', result: 7000, times: 5 };
+    await assert.rejects(() => client.userinfo(), (err) => err.code === 'pcloud_7000' && err.status === 400);
+  } finally {
+    await mock.close();
+  }
+});
+
+test('all 4xxx pCloud answers are retryable, not just 4000', async () => {
+  const mock = await new MockPCloud().listen();
+  const client = new PCloudClient({
+    apiHost: `http://${mock.host}`,
+    auth: mock.auth,
+    logger: silentLogger,
+    retryBaseDelayMs: 1,
+  });
+  try {
+    mock.failNext = { method: 'userinfo', result: 4100, times: 1 };
+    await client.userinfo();
+    assert.equal(mock.calls.filter((c) => c.method === 'userinfo').length, 2);
+  } finally {
+    await mock.close();
+  }
+});
+
+test('a download redirect to a non-pCloud host is refused (SSRF)', async () => {
+  // fetch follows redirects by default, bypassing downloadUrl's host
+  // allow-list: a hostile getfilelink/CDN response could redirect to cloud
+  // metadata (169.254.169.254) or an internal address.
+  const client = new PCloudClient({
+    apiHost: 'api.pcloud.com',
+    auth: 't',
+    logger: silentLogger,
+    fetchImpl: async () =>
+      new Response(null, { status: 302, headers: { location: 'http://169.254.169.254/latest/meta-data/' } }),
+  });
+  await assert.rejects(
+    () => client.fetchDownload('https://cdn.pcloud.com/path/file.bin'),
+    /outside pcloud\.com/,
+  );
+});
+
+test('a download redirect to a pCloud host is followed', async () => {
+  const seen = [];
+  const client = new PCloudClient({
+    apiHost: 'api.pcloud.com',
+    auth: 't',
+    logger: silentLogger,
+    fetchImpl: async (url) => {
+      seen.push(url);
+      if (seen.length === 1) {
+        return new Response(null, { status: 302, headers: { location: 'https://c2.pcloud.com/new/path' } });
+      }
+      return new Response('ok', { status: 200 });
+    },
+  });
+  const res = await client.fetchDownload('https://cdn.pcloud.com/path/file.bin');
+  assert.equal(res.status, 200);
+  assert.deepEqual(seen, ['https://cdn.pcloud.com/path/file.bin', 'https://c2.pcloud.com/new/path']);
+});
+
+test('a JSON response larger than the cap is refused instead of buffered', async () => {
+  // res.text() had no bound; a broken proxy or hostile upstream could make the
+  // client buffer arbitrary text. A Content-Length over the cap is rejected
+  // before reading the body.
+  const client = new PCloudClient({
+    apiHost: 'api.pcloud.com',
+    auth: 't',
+    logger: silentLogger,
+    retries: 0,
+    fetchImpl: async () =>
+      new Response('{}', { status: 200, headers: { 'content-length': String(65 * 1024 * 1024) } }),
+  });
+  await assert.rejects(() => client.call('userinfo'), /response exceeds/);
+});
+
 test('an uploadFile transport error never echoes the token URL', async () => {
   const client = new PCloudClient({
     apiHost: 'api.pcloud.com',

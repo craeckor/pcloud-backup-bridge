@@ -65,6 +65,11 @@ export function createApp({ config = loadConfig(), logger, fetchImpl } = {}) {
   const applyConfig = (nextConfig) => {
     if (!nextConfig) return;
     const previous = config;
+    const credentialsChanged =
+      (nextConfig.auth || '') !== (previous.auth || '') ||
+      (nextConfig.username || '') !== (previous.username || '') ||
+      (nextConfig.password || '') !== (previous.password || '') ||
+      (nextConfig.tfaSecret || '') !== (previous.tfaSecret || '');
     Object.assign(previous, nextConfig);
     client.updateConfig({
       apiHost: previous.scheme ? `${previous.scheme}://${previous.apiHost}` : previous.apiHost,
@@ -84,7 +89,7 @@ export function createApp({ config = loadConfig(), logger, fetchImpl } = {}) {
       folderCacheSize: previous.cache?.folderEntries ?? 2048,
       metadataCacheEntries: previous.cache?.metadataEntries ?? 5000,
     });
-    health.updateConfig({ staleAfterMs: previous.health?.staleAfterMs ?? 15 * 60_000 });
+    health.updateConfig({ staleAfterMs: previous.health?.staleAfterMs ?? 15 * 60_000, credentialsChanged });
     log.updateConfig?.({ level: previous.log?.level, format: previous.log?.format });
     return previous;
   };

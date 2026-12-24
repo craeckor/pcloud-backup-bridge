@@ -345,6 +345,29 @@ test('a value containing $ is written single-quoted so Compose cannot interpolat
   const back = decryptEnvText(enc2, privateKey);
   assert.equal(back, `PCLOUD_PASSWORD='${password}'\n`);
   assert.equal(parseDotEnv(back).PCLOUD_PASSWORD, password);
+
+  // A value with both `'` and `$` cannot be single-quoted (the parser has no
+  // escape for `'`); it round-trips through the parser in double quotes.
+  const tricky = "ab'c$def";
+  const { text: enc3 } = encryptEnvText(`P=${tricky}\n`, publicKey);
+  const back3 = decryptEnvText(enc3, privateKey);
+  assert.equal(parseDotEnv(back3).P, tricky);
+});
+
+test('an explicit key file that does not exist does not fall back to another key', () => {
+  const dir = tempDir();
+  try {
+    const envFile = join(dir, '.env');
+    writeFileSync(envFile, 'A=1\n');
+    createEnvKeyFile({ envFile }); // creates .env.key next to it
+    // A typo in --key-file must not silently use .env.key instead.
+    const missing = join(dir, 'typo.key');
+    const resolved = resolveEnvKey({ envFile, env: {}, keyFile: missing });
+    assert.equal(resolved.privateKey, null);
+    assert.equal(resolved.publicKey, null);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 test('dangerous keys in a .env file never reach the environment', () => {

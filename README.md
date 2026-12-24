@@ -138,9 +138,12 @@ obtain it. It starts a local redirect listener on `127.0.0.1:53682`, prints an
 authorization URL, and prints the resulting `PCLOUD_AUTH`, `PCLOUD_API_HOST` and
 `PCLOUD_LOCATION` values when you approve the app.
 
-This requires the app's registered redirect URI to be
-`http://127.0.0.1:53682/callback`, and it only works when the browser and the
-CLI are on the same machine.
+The redirect URI in the app console must match the one this command sends
+(`http://127.0.0.1:53682/callback` for the default host/port; pCloud rejects a
+`redirect_uri` that is not registered). It only works when the browser and the
+CLI are on the same machine. If pCloud's console refuses a port/path, use
+Option A2 (`login-manual`) instead — `http://localhost` is the URI verified to
+be accepted there.
 
 ### Option A2 — OAuth code flow without a listener (remote servers)
 
@@ -197,9 +200,9 @@ whitespace are stripped, so a sloppy terminal paste still works.
 
 > **No redirect URI registered?** The pCloud docs say `redirect_uri` is optional
 > for the code flow (the code is then displayed to the user) and mandatory for
-> the token flow; in practice pCloud rejects an unregistered `redirect_uri`
-> (`This 'redirect_uri' is not autorized.`). Omitting it entirely works:
-> open
+> the token flow; the CLI commands always send a `redirect_uri`, so register
+> one for them. If you would rather not register one, use the pCloud web flow
+> manually: open
 > `https://my.pcloud.com/oauth2/authorize?client_id=YOUR_CLIENT_ID&response_type=code`,
 > approve the app, then exchange the displayed code:
 >
@@ -438,11 +441,12 @@ value would kill a legitimately slow multi-GB transfer. Instead
 stops sending bytes. A slow but moving upload is never killed; a dead socket
 cannot occupy a concurrency slot forever.
 
-`BRIDGE_MAX_UPLOAD_BYTES=0` means no ceiling. That is safe for memory — an
-unrecognised size is spooled to a temp file, never buffered in RAM — but it does
-mean a client that declares no size can spool an arbitrarily large *plaintext*
-copy into the OS temp directory before the upload begins. If the bridge is
-reachable by anything you do not fully trust, set a ceiling.
+`BRIDGE_MAX_UPLOAD_BYTES=0` means no ceiling on a *declared* size. An unrecognised
+size is spooled to a temp file (never buffered in RAM) and is still bounded by
+the default spool ceiling of 16 GiB, so one client cannot fill the temp
+filesystem before the first byte reaches pCloud. If the bridge is reachable by
+anything you do not fully trust, set an explicit `BRIDGE_MAX_UPLOAD_BYTES`
+ceiling.
 
 Spool directories left behind by a `SIGKILL` or a power cut are removed
 automatically the next time `serve` starts (any `pcb-upload-*` directory older
@@ -610,12 +614,13 @@ With `prune=true` the response also carries what was removed:
 `prune=true` without any `keep*` value (query or configured default) is a `400`
 — it would otherwise delete every other backup in the directory.
 
-> **Send a `Content-Length`.** pCloud answers chunked uploads with HTTP 501, so
-> the bridge needs the exact body size before it starts streaming. `curl
-> --data-binary @file` and any client that sets `Content-Length` work. If the
-> size is unknown (chunked request body), the bridge spools the plaintext to a
-> temp file first to learn the size, then uploads — correct, but it needs disk
-> space equal to the backup.
+> **Send a `Content-Length`.** The live upload endpoint answers chunked uploads
+> with HTTP 501 (the public docs allow omitting it on a multipart POST; the
+> bridge follows the observed endpoint behaviour), so the exact body size is
+> needed before streaming starts. `curl --data-binary @file` and any client that
+> sets `Content-Length` work. If the size is unknown (chunked request body), the
+> bridge spools the plaintext to a temp file first to learn the size, then
+> uploads — correct, but it needs disk space equal to the backup.
 
 ### `GET /api/v1/backups/:id`
 
@@ -1109,9 +1114,10 @@ Implemented against <https://docs.pcloud.com>:
 | `listrevisions` | revision listing |
 | `oauth2_token` | code flow token exchange |
 | `login`, `tfa_login` | username/password login and 2FA (live-verified, not in the public docs) |
-| `getapiserver` | host discovery (`getApiServer`) |
 | `checksumfile` | available (`checksumFile`), not on the hot path |
-| `listtokens`, `logout` | CLI only (`token`), with the caveats above |
+| `listtokens` | `token` command (expiry dates; legacy `auth` tokens only) |
+| `getapiserver` | available (`getApiServer`), not called automatically |
+| `logout` | sent as a login parameter (`logout=1`); no standalone revoke command (OAuth tokens cannot be revoked via API) |
 
 ## License
 

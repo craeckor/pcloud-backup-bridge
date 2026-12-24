@@ -60,10 +60,23 @@ export function fromPCloud(payload, method) {
   // operators do not chase the wrong credential.
   if (code === 1000 || code === 2000 || code === 2094 || code === 2095) {
     const isPasswordLogin = method === 'login' || method === 'tfa_login';
-    const hint = isPasswordLogin
-      ? 'Check PCLOUD_USERNAME, PCLOUD_PASSWORD and PCLOUD_API_HOST (US vs EU host), then try `pcloud-backup login-password`.'
-      : 'The PCLOUD_AUTH token has expired or been revoked; obtain a new one with ' +
+    let hint;
+    if (isPasswordLogin) {
+      hint =
+        'Check PCLOUD_USERNAME, PCLOUD_PASSWORD and PCLOUD_API_HOST (US vs EU host), then try `pcloud-backup login-password`.';
+    } else if (code === 1000) {
+      // 1000 is "Log in required" — no credential reached pCloud (or this
+      // method did not accept the one that did). It is not necessarily an
+      // expired token, so do not send the operator chasing a new one.
+      hint =
+        'No pCloud credential was accepted for this call. Check that PCLOUD_AUTH (or ' +
+        'PCLOUD_USERNAME/PCLOUD_PASSWORD) is set for this process, then re-run; if the ' +
+        'token was revoked, obtain a new one with `pcloud-backup login` and restart the bridge.';
+    } else {
+      hint =
+        'The PCLOUD_AUTH token has expired or been revoked; obtain a new one with ' +
         '`pcloud-backup login` and restart the bridge.';
+    }
     return new AppError(`pCloud rejected the configured credential (${message}). ${hint}`, {
       status: 502,
       code: 'pcloud_auth_failed',
@@ -73,16 +86,20 @@ export function fromPCloud(payload, method) {
 
   // pCloud error classes (docs.pcloud.com/errors/):
   //   1xxx client misuse / 19xx transient sync, 2xxx invalid operation on user
-  //   data, 3xxx cannot be done, 4xxx rate limit (retryable), 5xxx server
-  //   (retryable). Only 4xxx and 5xxx are retried by the client, so a bad
-  //   filename or a missing folder is reported immediately rather than after
-  //   three attempts.
+  //   data, 3xxx cannot be done, 4xxx server unwilling to process (retryable),
+  //   5xxx server (retryable), 6xxx legitimate "action not required" replies,
+  //   7xxx user-facing conditions that are not real errors. The client retries
+  //   only 19xx/4xxx/5xxx, so a bad filename or missing folder is reported
+  //   immediately instead of after three attempts, and 6xxx/7xxx are never
+  //   presented as a server-side 502.
   let status = 502;
   if (code === 2003) status = 403;
   else if (code === 2009 || code === 2005) status = 404;
   else if (code === 2004) status = 409;
   else if (code === 2008) status = 507;
   else if (code === 4000) status = 429;
+  else if (code >= 4000 && code < 5000) status = 429;
+  else if (code >= 6000 && code < 8000) status = 400;
   else if (code >= 2000 && code < 3000) status = 400;
   else if (code >= 3000 && code < 4000) status = 502;
   else if (code >= 1000 && code < 2000) status = 400;

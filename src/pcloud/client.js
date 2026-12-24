@@ -30,6 +30,42 @@ function redactDetails(details) {
 
 const DEFAULT_TIMEOUT_MS = 120_000;
 const UPLOAD_TIMEOUT_MS = 0; // uploads may legitimately take a long time
+// Upper bound on a JSON API response body. `listfolder recursive=1` on a huge
+// archive is large, but a hostile/broken proxy or error page must not be able
+// to make the client buffer an arbitrary amount of text into memory.
+const MAX_RESPONSE_BYTES = 64 * 1024 * 1024;
+
+/**
+ * Reads a response body as text, refusing more than MAX_RESPONSE_BYTES.
+ * `res.text()` has no cap, and every JSON call goes through it.
+ */
+async function readResponseText(res) {
+  const declared = Number(res.headers?.get?.('content-length'));
+  if (Number.isFinite(declared) && declared > MAX_RESPONSE_BYTES) {
+    await res.body?.cancel?.().catch(() => {});
+    throw upstreamError(`pCloud response exceeds ${MAX_RESPONSE_BYTES} bytes`, {
+      contentLength: declared,
+    });
+  }
+  if (!res.body?.getReader) return res.text();
+  const reader = res.body.getReader();
+  const chunks = [];
+  let total = 0;
+  try {
+    for (;;) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      total += value.length;
+      if (total > MAX_RESPONSE_BYTES) {
+        throw upstreamError(`pCloud response exceeds ${MAX_RESPONSE_BYTES} bytes`);
+      }
+      chunks.push(Buffer.from(value));
+    }
+  } finally {
+    await reader.cancel().catch(() => {});
+  }
+  return Buffer.concat(chunks, total).toString('utf8');
+}
 
 /**
  * Parses a pCloud JSON response body.
@@ -156,9 +192,15 @@ export class PCloudClient {
    * permanently failed credential once the operator has fixed the config.
    */
   _invalidateAuth() {
-    this._authToken = '';
     this._authPromise = null;
     this._authGeneration += 1;
+    // Only drop the cached token when username/password can re-authenticate.
+    // With an OAuth/session token and no password login, leaving the token
+    // empty made the *next* call fail in token() with invalid_config (500)
+    // before any request went out — replacing the real pcloud_auth_failed with
+    // a misleading configuration error. Keeping the configured token means the
+    // next call reports the same upstream credential rejection.
+    this._authToken = this.username && this.password ? '' : this.auth;
   }
 
   /**
@@ -245,7 +287,7 @@ export class PCloudClient {
     } catch (err) {
       throw upstreamError(`pCloud ${method} request failed: ${redactMessage(err, true)}`, { method });
     }
-    const text = await res.text();
+    const text = await readResponseText(res);
     const payload = parseJsonPayload(text);
     if (!payload) {
       throw upstreamError(`pCloud returned non-JSON response for ${method}`, {
@@ -322,8 +364,9 @@ export class PCloudClient {
       return { auth: first.auth, payload: first };
     }
 
-    // 2297 is the documented challenge; 1022 is the same refusal from the
-    // legacy getauth path ("Please provide 'code'"). Treat both as 2FA.
+    // 2297 is the live-verified 2FA challenge (not in the public pCloud docs;
+    // see the README note on /login and /tfa_login). 1022 is the same refusal
+    // from the legacy getauth path ("Please provide 'code'"). Treat both as 2FA.
     const needsCode =
       first.result === 2297 ||
       first.result === 1022 ||
@@ -474,7 +517,7 @@ export class PCloudClient {
           headers: { Accept: 'application/json' },
           signal: timeoutMs ? AbortSignal.timeout(timeoutMs) : undefined,
         });
-        const text = await res.text();
+        const text = await readResponseText(res);
         const payload = parseJsonPayload(text);
         if (!payload) {
           throw upstreamError(`pCloud returned non-JSON response for ${method}`, {
@@ -489,11 +532,15 @@ export class PCloudClient {
 
         const err = fromPCloud(payload, method);
         // Auth failures are terminal: retrying an expired or revoked token
-        // just delays the error and burns rate limit. Only 4xxx (rate limit)
-        // and 5xxx (server) are transient per pCloud's error classes; a 2xxx
-        // validation error (bad name, missing folder) must not be retried.
+        // just delays the error and burns rate limit. Per pCloud's error
+        // classes (docs.pcloud.com/errors/) only 19xx (sync/transient),
+        // 4xxx (rate limit / server unwilling to process) and 5xxx (server)
+        // are retryable. 2xxx is bad user data, 3xxx cannot-be-done, and
+        // 6xxx/7xxx are legitimate non-error answers — those must never be
+        // retried. The previous `>= 5000` also matched 6xxx/7xxx.
         const result = Number(payload.result);
-        const transientResult = result === 4000 || result >= 5000 || (result >= 1900 && result < 2000);
+        const transientResult =
+          (result >= 1900 && result < 2000) || (result >= 4000 && result < 6000);
         const retryable = err.code !== 'pcloud_auth_failed' && transientResult;
         if (!retryable || attempt === retries) throw err;
         lastError = err;
@@ -688,11 +735,9 @@ export class PCloudClient {
       if (!signal?.aborted) this.health?.recordFailure(wrapped, 'uploadfile');
       throw wrapped;
     }
-    const text = await res.text();
-    let payload;
-    try {
-      payload = JSON.parse(text);
-    } catch {
+    const text = await readResponseText(res);
+    const payload = parseJsonPayload(text);
+    if (!payload) {
       const wrapped = upstreamError('pCloud returned non-JSON response for uploadfile', {
         status: res.status,
         body: redactDetails(text.slice(0, 500)),
@@ -737,10 +782,18 @@ export class PCloudClient {
       hostname === '::1' ||
       hostname === '[::1]' ||
       /^127(\.\d{1,3}){3}$/.test(hostname);
+    // Strip a port from the configured API host too: a proxy configured as
+    // `localhost:9000` was not recognised as loopback (the 127.x branch did
+    // strip it), so local downloads and metadata reads were refused.
+    const apiHostname = String(this.apiHost || '')
+      .replace(/^\[|\]$/g, '')
+      .replace(/:\d+$/, '')
+      .toLowerCase();
     const isLocalApi =
-      this.apiHost === 'localhost' ||
-      /^127(\.\d{1,3}){3}$/.test(this.apiHost.replace(/:\d+$/, '')) ||
-      this.apiHost.startsWith('[::1]');
+      apiHostname === 'localhost' ||
+      apiHostname === '::1' ||
+      apiHostname === '[::1]' ||
+      /^127(\.\d{1,3}){3}$/.test(apiHostname);
     // The mock exception must be loopback-to-loopback. Any other IPv4 (for
     // example 169.254.169.254 metadata or 10.x.x.x) is not a pCloud download
     // host and must be refused, or a hostile getfilelink response becomes an
@@ -757,6 +810,49 @@ export class PCloudClient {
       throw upstreamError('pCloud returned a malformed download path', { fileid });
     }
     return `${this.scheme}://${host}${path}`;
+  }
+
+  /**
+   * GETs a download URL, following redirects only to a validated pCloud host.
+   *
+   * `fetch` follows redirects automatically by default, which bypassed the
+   * `downloadUrl` allow-list: a compromised/MITM'd getfilelink or CDN response
+   * could answer with `Location: http://169.254.169.254/...` and undici would
+   * issue that request from the bridge's network position (SSRF). Each hop is
+   * re-validated through `downloadUrl`.
+   */
+  async fetchDownload(url, { headers = {}, signal, maxRedirects = 5 } = {}) {
+    let current = url;
+    for (let hop = 0; hop <= maxRedirects; hop += 1) {
+      const res = await this.fetch(current, { method: 'GET', headers, signal, redirect: 'manual' });
+      if (res.status < 300 || res.status >= 400) return res;
+      const location = res.headers.get('location');
+      await res.body?.cancel?.().catch(() => {});
+      if (!location) {
+        throw upstreamError(`Download redirect (HTTP ${res.status}) without a Location header`);
+      }
+      let next;
+      try {
+        next = new URL(location, current);
+      } catch {
+        throw upstreamError('Download redirect pointed at a malformed URL');
+      }
+      if (next.protocol !== 'https:' && next.protocol !== 'http:') {
+        throw upstreamError('Download redirect used an unsupported scheme');
+      }
+      const validated = this.downloadUrl(
+        { hosts: [next.host], path: `${next.pathname}${next.search}` },
+        0,
+      );
+      if (validated !== next.toString()) {
+        // downloadUrl rebuilds the URL; reconstructing must match exactly, or
+        // something about the Location (userinfo, odd authority) was not
+        // validated.
+        throw upstreamError('Download redirect pointed outside pcloud.com');
+      }
+      current = next.toString();
+    }
+    throw upstreamError('Too many download redirects');
   }
 
   /**
@@ -781,7 +877,7 @@ export class PCloudClient {
       : null;
     let res;
     try {
-      res = await this.fetch(url, { method: 'GET', signal: controller.signal });
+      res = await this.fetchDownload(url, { signal: controller.signal });
     } finally {
       // Release the timer before the body is consumed: from here on the
       // download is limited by bandwidth, not by a clock.

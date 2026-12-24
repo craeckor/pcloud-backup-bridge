@@ -72,7 +72,9 @@ export class MetadataCache {
 
   /** Changes the entry cap without dropping what is already cached. */
   setMax(max) {
-    if (!Number.isFinite(max) || max <= 0) return;
+    // 0 is a valid cap (disables the cache): config allows
+    // PCLOUD_METADATA_CACHE_ENTRIES=0, and a live reload to 0 must evict.
+    if (!Number.isFinite(max) || max < 0) return;
     this.max = max;
     while (this.map.size > this.max) {
       const oldest = this.map.keys().next().value;

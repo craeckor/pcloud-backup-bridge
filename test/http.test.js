@@ -454,6 +454,38 @@ test('upload with prune=true keeps only the newest N in that directory', async (
   }
 });
 
+test('upload with prune=true at the archive root does not prune subdirectories', async () => {
+  const ctx = await setup();
+  try {
+    for (const [name, day] of [
+      ['root-0.bin', 1],
+      ['db/db-0.bin', 1],
+      ['web/web-0.bin', 1],
+    ]) {
+      const res = await ctx.api(
+        `/api/v1/backups?name=${encodeURIComponent(name)}&createdAt=${encodeURIComponent(
+          new Date(Date.UTC(2026, 0, day)).toISOString(),
+        )}`,
+        { method: 'PUT', body: Buffer.from('x') },
+      );
+      assert.equal(res.status, 201);
+    }
+    const res = await ctx.api(
+      `/api/v1/backups?name=root-1.bin&prune=true&keepLast=1&createdAt=${encodeURIComponent(
+        new Date(Date.UTC(2026, 0, 2)).toISOString(),
+      )}`,
+      { method: 'PUT', body: Buffer.from('y') },
+    );
+    assert.equal(res.status, 201);
+    assert.deepEqual(res.json.pruned.deleted.map((d) => d.name), ['root-0.bin']);
+
+    const list = await ctx.api('/api/v1/backups');
+    assert.equal(list.json.count, 3);
+  } finally {
+    await ctx.close();
+  }
+});
+
 test('upload with prune=true falls back to the configured retention defaults', async () => {
   const ctx = await setup({ retention: { keepLast: 2 } });
   try {

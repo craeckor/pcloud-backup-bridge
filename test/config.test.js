@@ -147,6 +147,11 @@ test('normaliseName rejects names that break on Windows or forge log lines', () 
   assert.equal(normaliseName('db/name...'), 'db/name');
   // A segment longer than a filesystem allows is rejected.
   assert.throws(() => normaliseName('x'.repeat(256)), /segment is too long/);
+  // Characters Windows forbids would fail or become alternate data streams on
+  // restore, breaking "restores under the same name on any OS".
+  for (const name of ['db/a:b.bin', 'foo?bar', 'a*b', 'a"b', 'a<b', 'a>b', 'a|b']) {
+    assert.throws(() => normaliseName(name), /character Windows cannot store/, name);
+  }
 });
 
 test('name and config trimming stays linear on long unmatched runs', () => {

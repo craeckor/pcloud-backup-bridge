@@ -350,6 +350,42 @@ test('CLI: upload --prune only touches its own directory', async () => {
   }
 });
 
+test('CLI: upload --prune at the archive root only touches root-level backups', async () => {
+  // `dir` is '' for a root-level upload. Passing that to applyRetention as a
+  // prefix meant "the whole archive", so a root upload with --prune deleted
+  // backups in unrelated subdirectories.
+  const h = await startCliHarness();
+  try {
+    for (const [name, body] of [
+      ['root-0.bin', 'r0'],
+      ['db/db-0.bin', 'd0'],
+      ['web/web-0.bin', 'w0'],
+    ]) {
+      const src = await h.write(name.replace(/\//g, '_'), Buffer.from(body));
+      assert.equal(
+        (await h.run(['upload', src, '--name', name, '--created-at', '2026-01-01T00:00:00Z', '--json'])).code,
+        0,
+      );
+    }
+    const src = await h.write('root-1.bin', Buffer.from('r1'));
+    const res = await h.run([
+      'upload', src, '--name', 'root-1.bin',
+      '--created-at', '2026-01-02T00:00:00Z',
+      '--prune', '--keep-last', '1', '--json',
+    ]);
+    assert.equal(res.code, 0, res.stderr);
+    assert.deepEqual(JSON.parse(res.stdout).pruned.deleted.map((d) => d.name), ['root-0.bin']);
+
+    const listed = JSON.parse((await h.run(['list', '--json'])).stdout);
+    assert.deepEqual(
+      listed.backups.map((b) => b.name).sort(),
+      ['db/db-0.bin', 'root-1.bin', 'web/web-0.bin'],
+    );
+  } finally {
+    await h.close();
+  }
+});
+
 test('CLI: upload --prune falls back to BACKUP_KEEP_* env defaults', async () => {
   const h = await startCliHarness({ env: { BACKUP_KEEP_LAST: '2' } });
   try {

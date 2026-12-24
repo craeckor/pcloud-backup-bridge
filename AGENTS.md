@@ -114,8 +114,9 @@ disagree, CONTRIBUTING.md is authoritative and this list is stale.
 1. **Encryption is applied before upload, always.** `BackupStore.upload` wraps
    the stream in `encryptStream` when `encryption.enabled`. Nothing in
    `src/http/` may stream a plaintext body straight to `client.uploadFile`.
-2. **`uploadFile` requires an exact `Content-Length`.** pCloud answers chunked
-   uploads with HTTP 501. Hence `containerSize()` and, for unknown-size
+2. **`uploadFile` requires an exact `Content-Length`.** The live endpoint
+   answers chunked uploads with HTTP 501 (the public docs allow omitting it, so
+   this is an observed quirk). Hence `containerSize()` and, for unknown-size
    uploads, `spoolToTemp()`.
 3. **OAuth tokens go in `access_token=`, legacy tokens in `auth=`.** Sending an
    OAuth token as `auth` returns result `2000`. See
@@ -349,7 +350,7 @@ Verified against the live API. Each caused a real bug at some point.
 | `logout` returns `auth_deleted: false` | OAuth tokens **cannot be revoked via API** |
 | `listtokens` returns `1000` | It only accepts legacy `auth` tokens, not OAuth |
 | Download URL 404s | Build it as `https://{hosts[0]}{path}` from `getfilelink` |
-| Redirect URI rejected | Only `http://localhost` works — not `http://localhost/` or with a port |
+| Redirect URI rejected | The `redirect_uri` must match the one registered in the app console; for `login-manual` only `http://localhost` is verified to be accepted (not `http://localhost/` or a port) |
 | Large downloads abort with "aborted due to timeout" | A body-level timeout; pCloud throttles per connection (~10 MiB/s), so a 1 GiB object needs ~6.5 min |
 
 There are **no refresh tokens** in the pCloud API. A token lives 365 days

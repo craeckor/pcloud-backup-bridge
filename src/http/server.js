@@ -2,7 +2,7 @@ import { createServer } from 'node:http';
 import { AppError, notFound } from '../util/errors.js';
 import { createAuth } from './auth.js';
 import { buildRouter } from './router.js';
-import { sendError, sendJson } from './respond.js';
+import { closeIfBodyUnread, sendError, sendJson } from './respond.js';
 
 /**
  * Creates the bridge HTTP server.
@@ -40,11 +40,13 @@ export function createBridgeServer({ store, config, logger, health, getApiToken 
       // Host must not influence which path the router matches. Requests with
       // an authority are refused outright rather than re-interpreted.
       if (/^[a-z][a-z0-9+.-]*:\/\//i.test(req.url) || req.url.startsWith('//')) {
+        closeIfBodyUnread(req, res);
         sendJson(res, 400, { error: { code: 'bad_request', message: 'Malformed request URL' } });
         return;
       }
       url = new URL(req.url, 'http://localhost');
     } catch {
+      closeIfBodyUnread(req, res);
       sendJson(res, 400, { error: { code: 'bad_request', message: 'Malformed request URL' } });
       return;
     }
@@ -77,6 +79,7 @@ export function createBridgeServer({ store, config, logger, health, getApiToken 
     const maxConcurrent = maxConcurrentLimit();
     if (active >= maxConcurrent) {
       res.setHeader('Retry-After', '1');
+      closeIfBodyUnread(req, res);
       sendJson(res, 503, {
         error: { code: 'busy', message: `Too many concurrent requests (limit ${maxConcurrent})` },
       });
@@ -99,6 +102,13 @@ export function createBridgeServer({ store, config, logger, health, getApiToken 
       }
       sendJson(res, 200, result);
     } catch (err) {
+      // An unauthenticated or failed request never reads its body. Closing
+      // the idle keep-alive socket bounds an unauthenticated header-only POST
+      // to one round-trip instead of keepAliveTimeout.
+      if (!res.headersSent) {
+        const status = err instanceof AppError ? err.status : 500;
+        if (status === 401 || status === 403) closeIfBodyUnread(req, res);
+      }
       sendError(res, err, logger);
     } finally {
       active -= 1;

@@ -247,7 +247,9 @@ export function buildRouter({ store, config, logger, startedAt, health }) {
       const policy = prunePolicy;
       const dir = name.includes('/') ? name.slice(0, name.lastIndexOf('/')) : '';
       try {
-        const pruned = await store.applyRetention(policy, { prefix: dir });
+        // `directory` scopes to this exact directory. Passing `dir` as only a
+        // prefix meant a root-level upload (dir '') pruned every subdirectory.
+        const pruned = await store.applyRetention(policy, { prefix: dir, directory: dir });
         return {
           status: 201,
           body: {

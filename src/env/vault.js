@@ -74,11 +74,18 @@ export function resolveEnvKey({ envFile, env = process.env, keyFile } = {}) {
   const explicitPublic = String(map.get(ENV_KEY_VARS.public) || '').trim();
   const mapKeyFile = String(map.get('PCB_ENV_KEY_FILE') || '').trim();
 
+  // An explicitly supplied key file (`--key-file`) is authoritative: if it
+  // does not exist, do NOT fall back to PCB_ENV_KEY_FILE or `.env.key`, or a
+  // typo silently encrypts/decrypts with a different key than the operator
+  // specified.
   const candidates = [];
-  if (keyFile) candidates.push(resolve(keyFile));
-  if (mapKeyFile && !candidates.includes(resolve(mapKeyFile))) candidates.push(resolve(mapKeyFile));
-  const fallback = defaultEnvKeyPath(envFile);
-  if (!candidates.includes(fallback)) candidates.push(fallback);
+  if (keyFile) {
+    candidates.push(resolve(keyFile));
+  } else {
+    if (mapKeyFile) candidates.push(resolve(mapKeyFile));
+    const fallback = defaultEnvKeyPath(envFile);
+    if (!candidates.includes(fallback)) candidates.push(fallback);
+  }
 
   let fileValues = null;
   let fileUsed = null;

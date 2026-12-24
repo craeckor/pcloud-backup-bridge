@@ -115,7 +115,13 @@ function normaliseFolder(folder) {
  */
 export function loadConfig(env = process.env, { requireCredentials = true } = {}) {
   const location = String(env.PCLOUD_LOCATION || '').trim().toLowerCase();
-  let apiHost = String(env.PCLOUD_API_HOST || '').trim() || LOCATION_HOSTS[location] || '';
+  const explicitHost = String(env.PCLOUD_API_HOST || '').trim();
+  // Remember whether the operator actually chose a host/location. The US host
+  // is only a fallback for API calls; the OAuth redirect names the account's
+  // real data centre (`hostname=eapi.pcloud.com`), and the fallback must not
+  // override it during `login`/`login-manual`.
+  const apiHostExplicit = Boolean(explicitHost || LOCATION_HOSTS[location]);
+  let apiHost = explicitHost || LOCATION_HOSTS[location] || '';
   if (!apiHost) {
     // Default to the US host when nothing else is configured.
     apiHost = LOCATION_HOSTS.us;
@@ -130,7 +136,7 @@ export function loadConfig(env = process.env, { requireCredentials = true } = {}
       code: 'invalid_config',
     });
   }
-  if (scheme === 'http' && !env.PCLOUD_ALLOW_INSECURE_HTTP) {
+  if (scheme === 'http' && !bool(env.PCLOUD_ALLOW_INSECURE_HTTP, false)) {
     // pCloud carries the token in the query string, so plain http exposes it
     // to every intermediary. Loopback is still allowed for local proxies/tests.
     const hostOnly = apiHost.replace(/:\d+$/, '').replace(/^\[|\]$/g, '').toLowerCase();
@@ -169,6 +175,7 @@ export function loadConfig(env = process.env, { requireCredentials = true } = {}
   }
   const config = {
     apiHost,
+    apiHostExplicit,
     scheme,
     location: location || (apiHost.startsWith('eapi') ? 'eu' : 'us'),
     auth,
