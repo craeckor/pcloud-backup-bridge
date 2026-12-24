@@ -95,8 +95,10 @@ values undecryptable. Restore the key, or pass `--force` to accept it.
   `PCB_ENV_PRIVATE_KEY`, or at `PCB_ENV_KEY_FILE`, or in `--key-file`). Keep it
   out of git — it is already ignored — and back it up separately. Without it the
   encrypted values cannot be recovered.
-- On startup, values are decrypted automatically; **encrypted values in the real
-  environment** (e.g. Docker `env_file:`) are decrypted too.
+- On startup, values are decrypted automatically; encrypted values passed in the
+  real environment (for example by systemd `EnvironmentFile=`) are decrypted
+  too. Docker does not use `env_file:` — it mounts the config directory instead,
+  see [Docker](#docker).
 - `serve` **watches** the env file and converts plaintext entries to encrypted
   ones automatically, both on startup and when the file changes, as long as a
   key is available (from `env keygen`, `PCB_ENV_PRIVATE_KEY` or `--key-file`).
