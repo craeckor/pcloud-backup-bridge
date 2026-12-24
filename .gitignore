@@ -16,6 +16,8 @@ coverage/
 dist/
 # Docker bind-mount for the plaintext upload spool (up to 16 GiB).
 /spool/
+# Docker bind-mount for `.env` and `.env.key` (read-write, watched live).
+/config/
 # Local test fixtures: a real ZIP and the pCloud app credentials used to upload
 # it during the manual round-trip test.
 test-upload/

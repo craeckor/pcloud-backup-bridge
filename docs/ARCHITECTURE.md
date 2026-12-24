@@ -231,6 +231,9 @@ decrypted with the X25519 private key from `PCB_ENV_PRIVATE_KEY`, `--key-file`,
   when the encryption key or backup folder changed; `createAuth` reads
   `BRIDGE_API_TOKEN` per request.
 - An invalid edit is logged and the previous configuration stays in effect.
+- In Docker, `PCB_ENV_FILE=/config/.env` and `./config` is mounted read-write.
+  Compose `env_file:` is deliberately not used: it injects values once at create
+  time, never re-reads the file, and interpolates `$VAR` in the values.
 
 ---
 

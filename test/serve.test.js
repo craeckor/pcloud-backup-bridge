@@ -110,6 +110,100 @@ test('serve: full lifecycle over HTTP', async () => {
   }
 });
 
+test('serve: a mounted env file is watched, encrypted in place and reloaded live', async () => {
+  // The Docker deployment mounts the config directory and points PCB_ENV_FILE
+  // at it instead of using `env_file:` (which is a one-shot injection).
+  // Without a real file to watch, live reload and in-place encryption silently
+  // do nothing; this pins the mount-based path end to end.
+  const { mkdtempSync, writeFileSync, readFileSync, rmSync } = await import('node:fs');
+  const { tmpdir } = await import('node:os');
+  const { join } = await import('node:path');
+  const { createEnvKeyFile } = await import('../src/env/vault.js');
+  const mock = await new MockPCloud().listen();
+  const dir = mkdtempSync(join(tmpdir(), 'pcb-serve-env-'));
+  const envFile = join(dir, '.env');
+  const port = 20000 + Math.floor(Math.random() * 1000);
+  const key = randomBytes(32).toString('base64');
+  writeFileSync(
+    envFile,
+    [
+      `PCLOUD_API_HOST=http://${mock.host}`,
+      'PCLOUD_AUTH=test-token',
+      'PCLOUD_BACKUP_FOLDER=/Backups',
+      `PCLOUD_ENCRYPTION_KEY=${key}`,
+      'BRIDGE_HOST=127.0.0.1',
+      `BRIDGE_PORT=${port}`,
+      'BRIDGE_API_TOKEN=first-token',
+      '',
+    ].join('\n'),
+  );
+  createEnvKeyFile({ envFile });
+
+  const child = spawn(process.execPath, ['bin/pcloud-backup.js', 'serve'], {
+    cwd: ROOT,
+    env: {
+      PATH: process.env.PATH,
+      SystemRoot: process.env.SystemRoot,
+      TEMP: process.env.TEMP,
+      TMP: process.env.TMP,
+      PCB_ENV_FILE: envFile,
+      PCB_LOG_LEVEL: 'error',
+    },
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  let stderr = '';
+  child.stderr.on('data', (d) => {
+    stderr += d;
+  });
+  const base = `http://127.0.0.1:${port}`;
+
+  try {
+    let ready = false;
+    for (let i = 0; i < 100; i += 1) {
+      try {
+        if ((await fetch(`${base}/health`)).ok) {
+          ready = true;
+          break;
+        }
+      } catch {
+        /* not up yet */
+      }
+      await new Promise((r) => setTimeout(r, 100));
+    }
+    assert.ok(ready, `server did not start: ${stderr}`);
+
+    const first = await fetch(`${base}/api/v1/backups`, { headers: { Authorization: 'Bearer first-token' } });
+    assert.equal(first.status, 200);
+    // serve encrypts plaintext values in place when .env.key sits next to the file.
+    assert.match(readFileSync(envFile, 'utf8'), /PCLOUD_AUTH=enc:v1:/);
+
+    // Overwrite the token with plaintext, like an operator editing the mounted
+    // file: it must be re-encrypted and take effect without a restart.
+    const edited = readFileSync(envFile, 'utf8').replace(/^BRIDGE_API_TOKEN=.*$/m, 'BRIDGE_API_TOKEN=second-token');
+    writeFileSync(envFile, edited);
+    let rotated = false;
+    for (let i = 0; i < 60; i += 1) {
+      const res = await fetch(`${base}/api/v1/backups`, { headers: { Authorization: 'Bearer second-token' } });
+      if (res.status === 200) {
+        rotated = true;
+        break;
+      }
+      await new Promise((r) => setTimeout(r, 100));
+    }
+    assert.ok(rotated, `the rotated token must take effect live: ${stderr}`);
+    assert.equal(
+      (await fetch(`${base}/api/v1/backups`, { headers: { Authorization: 'Bearer first-token' } })).status,
+      401,
+    );
+    assert.match(readFileSync(envFile, 'utf8'), /BRIDGE_API_TOKEN=enc:v1:/);
+  } finally {
+    child.kill();
+    await new Promise((resolve) => child.on('close', resolve));
+    await mock.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test('serve: graceful shutdown on SIGTERM', async (t) => {
   if (process.platform === 'win32') {
     // Windows has no real SIGTERM: child.kill() force-terminates the process,

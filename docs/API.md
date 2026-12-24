@@ -90,6 +90,9 @@ Loads a `.env` file into `process.env` **without overwriting existing
 variables**, so a real environment variable always wins over the file.
 
 Returns `{ loaded, path, keys }` where `keys` lists what was actually applied.
+The CLI resolves `path` from `--env`, else `PCB_ENV_FILE`, else `./.env`. In
+Docker that is `PCB_ENV_FILE=/config/.env`; the compose file deliberately does
+not use `env_file:` because it is a one-time injection that is never re-read.
 
 ### `parseDotEnv(text)`
 

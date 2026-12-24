@@ -7,11 +7,14 @@ services:
     # Give the bridge time to drain in-flight transfers on stop (it waits up
     # to 120 s); the Docker default is 10 s, which SIGKILLs mid-upload.
     stop_grace_period: 130s
-    env_file:
-      - .env
+    # NO `env_file:`: Compose injects env_file values once at container create
+    # and never again, and it interpolates `$VAR` in them. The bridge instead
+    # reads the mounted config directory itself, so edits take effect live
+    # (serve watches it) and plaintext values are encrypted in place.
     environment:
       BRIDGE_HOST: 0.0.0.0
       BRIDGE_PORT: "8787"
+      PCB_ENV_FILE: /config/.env
       # An upload of unknown size is spooled to a temp file before it is sent,
       # because pCloud rejects chunked uploads. Point the spool at a disk-backed
       # volume: a tmpfs would hold that plaintext copy in RAM, and the default
@@ -21,6 +24,13 @@ services:
       # Bind to loopback only; put a reverse proxy in front for remote access.
       - "127.0.0.1:8787:8787"
     volumes:
+      # Config directory, mounted read-write and watched by the bridge.
+      # It holds `.env` and (when env encryption is used) `.env.key`. Mount the
+      # DIRECTORY, not individual files: atomic writes (temp + rename) replace
+      # the inode, so a single-file bind mount would keep showing the old file.
+      # The container user is uid 100 / gid 101; chown this directory to
+      # 100:101 so it can read the config and encrypt values in place.
+      - ./config:/config
       # Disk-backed spool directory. Give it room for the largest backup whose
       # size the client cannot declare up front.
       - ./spool:/spool

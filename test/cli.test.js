@@ -54,6 +54,47 @@ test('CLI: env keygen/encrypt/show/decrypt round-trip in a scratch dir', async (
   }
 });
 
+test('CLI: PCB_ENV_FILE selects the env file for env subcommands', async () => {
+  const { mkdtempSync, writeFileSync, rmSync, readFileSync, existsSync } = await import('node:fs');
+  const { tmpdir } = await import('node:os');
+  const { spawn } = await import('node:child_process');
+  const dir = mkdtempSync(join(tmpdir(), 'pcb-cli-envfile-'));
+  const script = new URL('../bin/pcloud-backup.js', import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, '$1');
+  const file = join(dir, 'mounted.env');
+  const run = (args) =>
+    new Promise((resolve) => {
+      const child = spawn(process.execPath, [script, ...args], {
+        cwd: dir,
+        env: { PATH: process.env.PATH, SystemRoot: process.env.SystemRoot, PCB_ENV_FILE: file },
+      });
+      let stdout = '';
+      let stderr = '';
+      child.stdout.on('data', (d) => (stdout += d));
+      child.stderr.on('data', (d) => (stderr += d));
+      child.on('close', (code) => resolve({ code, stdout, stderr }));
+    });
+  try {
+    writeFileSync(file, 'PCLOUD_AUTH=from-mounted-file\n');
+    assert.equal((await run(['env', 'keygen'])).code, 0);
+    assert.ok(existsSync(join(dir, '.env.key')), 'the key file is created next to PCB_ENV_FILE');
+    const encrypted = await run(['env', 'encrypt', '--in-place']);
+    assert.equal(encrypted.code, 0, encrypted.stderr);
+    assert.match(readFileSync(file, 'utf8'), /PCLOUD_AUTH=enc:v1:/);
+    const shown = await run(['env', 'show', '--json']);
+    assert.equal(shown.code, 0, shown.stderr);
+    assert.equal(JSON.parse(shown.stdout).values.PCLOUD_AUTH, 'from-mounted-file');
+
+    // An explicit --env still wins over PCB_ENV_FILE.
+    const other = join(dir, 'other.env');
+    writeFileSync(other, 'PCLOUD_AUTH=from-other-file\n');
+    const otherShown = await run(['--env', other, 'env', 'show', '--json']);
+    assert.equal(otherShown.code, 0, otherShown.stderr);
+    assert.equal(JSON.parse(otherShown.stdout).values.PCLOUD_AUTH, 'from-other-file');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test('CLI: env show never prints key variables', async () => {
   const { mkdtempSync, writeFileSync, rmSync } = await import('node:fs');
   const { tmpdir } = await import('node:os');

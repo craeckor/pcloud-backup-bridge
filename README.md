@@ -46,7 +46,7 @@ The CLI reads a **`.env` file from the working directory** automatically, so you
 do not need to `export` anything or use `dotenv`. Precedence, highest first:
 
 1. Real environment variables (`PCLOUD_AUTH=... node bin/pcloud-backup.js ...`)
-2. The file passed with `--env <path>`
+2. The file passed with `--env <path>` (or `PCB_ENV_FILE`, when `--env` is not given)
 3. `./.env` in the working directory
 4. Built-in defaults
 
@@ -390,6 +390,7 @@ full list.
 | `PCLOUD_AUTH_PARAM` | derived | `access_token` or `auth`; default `access_token` when `PCLOUD_AUTH` is set, else `auth` |
 | `PCB_ENV_PRIVATE_KEY` / `PCB_ENV_PUBLIC_KEY` | — | Key pair for decrypting/encrypting `enc:v1:` env values (otherwise `.env.key`) |
 | `PCB_ENV_KEY_FILE` | `.env.key` | Path to the env encryption key file |
+| `PCB_ENV_FILE` | — | Env file to load when `--env` is not given (`--env` wins) |
 | `PCLOUD_USERNAME` / `PCLOUD_PASSWORD` | — | Alternative login |
 | `PCLOUD_TFA_SECRET` | — | TOTP secret (base32 or `otpauth://` URI) for 2FA accounts |
 | `PCLOUD_LOCATION` | `us` | `us` or `eu` |
@@ -912,13 +913,45 @@ rc-service pcloud-backup start
 ### Docker
 
 ```bash
-mkdir -p spool
-sudo chown 100:101 spool   # the image's unprivileged `bridge` user; adjust if you changed it
+mkdir -p config spool
+cp .env.example config/.env
+$EDITOR config/.env
+# The image runs as uid 100 / gid 101 (`bridge`). It needs to read config/.env
+# and, when env encryption is enabled, rewrite it in place. It also writes
+# upload spools into ./spool.
+sudo chown -R 100:101 config spool
 docker compose up -d --build
 ```
 
 The compose file binds to `127.0.0.1` only. Put a TLS-terminating reverse proxy
 in front if you need remote access.
+
+**The config directory is mounted read-write, not injected with `env_file:`.**
+`env_file:` is a one-time snapshot copied into the container environment at
+create time: Compose does not re-read the file afterwards, and it also expands
+`$VAR` inside those values. Instead the bridge mounts `./config` at `/config`,
+`PCB_ENV_FILE=/config/.env` points it at the file, and the running process
+watches it:
+
+- edit `config/.env` and the new value takes effect immediately (no restart);
+- if a key file (`config/.env.key`, or `PCB_ENV_PRIVATE_KEY` in `.env`) is
+  present, `serve` encrypts plaintext values in place, so a manually written
+  plaintext secret becomes `enc:v1:` as soon as the file is saved;
+- rotate `config/.env.key` and the change is picked up too.
+
+Mount the **directory**, not `.env` itself. Writes are atomic (temp file +
+rename), which replaces the inode; a single-file bind mount keeps showing the
+old inode and the container would never see the update.
+
+To enable env encryption:
+
+```bash
+docker compose run --rm pcloud-backup env keygen          # writes config/.env.key
+docker compose run --rm pcloud-backup env encrypt --in-place
+```
+
+Back up `config/.env.key` somewhere safe: without it the encrypted values
+cannot be recovered.
 
 The `./spool` bind mount is the disk-backed temp space for uploads whose size
 the client does not declare (up to 16 GiB of plaintext). Docker creates a

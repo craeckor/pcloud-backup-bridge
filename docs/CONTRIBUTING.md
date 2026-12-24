@@ -461,6 +461,24 @@ is discarded rather than published.
 *Why:* editing `.env` on a server should not require restarting a bridge that
 may be mid-upload, and a typo must not take a working service down.
 
+### 43. The container reads `.env` from a mounted directory, never `env_file:`
+
+`docker-compose.yml` does not use Compose `env_file:`. It mounts `./config` at
+`/config`, sets `PCB_ENV_FILE=/config/.env`, and lets the bridge read, watch
+and rewrite the file like any other deployment. The directory (not the file)
+is the mount unit: value rewrites are atomic temp + rename, which replaces the
+inode a single-file bind mount would pin.
+
+*Why:* `env_file:` is a one-time injection into the container environment at
+create time — Compose never re-reads the file afterwards, so the live-reload
+and in-place encryption of invariant 42 silently could not work in the shipped
+Docker setup. Compose also interpolates `$VAR` inside `env_file:` values, which
+truncated a `$`-containing password and emitted "variable is not set"
+warnings. Values arriving through `env_file:` are also "fixed" overrides in
+`EnvManager`, so editing the file could never replace them. In a container the
+host directory must be owned by uid 100 / gid 101, or the non-root bridge user
+cannot read `.env` (a mode-600 root file) or write the re-encrypted result.
+
 ---
 
 ## Adding an HTTP endpoint

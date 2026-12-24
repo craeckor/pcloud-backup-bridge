@@ -75,7 +75,8 @@ Usage:
 
 Global options:
   --json          Machine readable output
-  --env <path>    Read configuration from this file (in addition to ./.env)
+  --env <path>    Read configuration from this file (in addition to ./.env;
+                  defaults to $PCB_ENV_FILE when set)
   --key-file PATH Key file holding the env encryption key (default .env.key)
   --no-progress   Disable the upload/download progress line
   --verbose       Debug logging
@@ -161,7 +162,7 @@ function table(rows, columns) {
 }
 
 function envFileFor(flags, positional) {
-  return resolve(positional[0] || flags.env || '.env');
+  return resolve(positional[0] || flags.env || process.env.PCB_ENV_FILE || '.env');
 }
 
 function readTextFile(file) {
@@ -512,7 +513,7 @@ async function main() {
   // `serve` keeps the manager so it can watch for changes and re-apply them
   // without a restart.
   const dotenv = loadDotEnv({
-    path: flags.env,
+    path: flags.env || process.env.PCB_ENV_FILE,
     keyFile: flags['key-file'],
     watch: command === 'serve',
     encryptPlaintext: command === 'serve',

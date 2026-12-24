@@ -262,6 +262,12 @@ disagree, CONTRIBUTING.md is authoritative and this list is stale.
     an encrypted file is re-encrypted in place. Rotating a credential drops
     cached tokens/logins, discards a login that was already in flight, and
     drops cached decrypted headers so the next request uses the new value.
+41. **Docker mounts the config directory; it never uses `env_file:`.** Compose
+    `env_file:` is a one-time injection that it never re-reads and that it
+    interpolates `$VAR` in, so live reload and in-place encryption cannot work
+    through it. `docker-compose.yml` mounts `./config:/config` read-write and
+    sets `PCB_ENV_FILE=/config/.env`; the host directory must be owned by the
+    container uid/gid (100:101) because the image runs as non-root.
 
 Full rationale: [docs/CONTRIBUTING.md#invariants](docs/CONTRIBUTING.md#invariants).
 
