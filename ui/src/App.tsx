@@ -121,15 +121,88 @@ function buildFolders(backups: BackupEntry[]): Map<string, FolderNode> {
   for (const backup of backups) {
     const parts = backup.name.split('/');
     parts.pop();
-    const dir = parts.join('/');
-    ensure(dir).files.push(backup);
-    for (const key of nodes.keys()) {
-      if (dir === key || dir.startsWith(`${key ? `${key}/` : ''}`)) {
-        nodes.get(key)!.count += 1;
-      }
+    ensure('').count += 1;
+    let current = '';
+    for (const segment of parts) {
+      current = current ? `${current}/${segment}` : segment;
+      ensure(current).count += 1;
     }
+    ensure(current).files.push(backup);
   }
+  for (const node of nodes.values()) node.children.sort((a, b) => a.localeCompare(b));
   return nodes;
+}
+
+function FolderTree({
+  nodes,
+  parent,
+  selected,
+  expanded,
+  onSelect,
+  onToggle,
+}: {
+  nodes: Map<string, FolderNode>;
+  parent: string;
+  selected: string;
+  expanded: Set<string>;
+  onSelect: (path: string) => void;
+  onToggle: (path: string) => void;
+}) {
+  const node = nodes.get(parent);
+  if (!node) return null;
+  const isExpanded = expanded.has(parent);
+  return (
+    <div className="grid gap-0.5">
+      <div
+        className={cn(
+          'hover:bg-accent flex w-full min-w-0 items-center gap-1 rounded-md pr-1.5 text-sm transition-colors',
+          selected === parent && 'bg-accent font-medium',
+        )}
+        style={{ paddingLeft: `${6 + node.depth * 14}px`, paddingTop: '6px', paddingBottom: '6px' }}
+      >
+        {node.children.length > 0 ? (
+          <button
+            type="button"
+            aria-label={isExpanded ? `Collapse ${node.label}` : `Expand ${node.label}`}
+            aria-expanded={isExpanded}
+            className="text-muted-foreground hover:text-foreground flex size-4 shrink-0 items-center justify-center rounded"
+            onClick={(event) => {
+              event.stopPropagation();
+              onToggle(parent);
+            }}
+          >
+            <ChevronRight className={cn('size-3.5 transition-transform', isExpanded && 'rotate-90')} />
+          </button>
+        ) : (
+          <span className="size-4 shrink-0" />
+        )}
+        <button
+          type="button"
+          onClick={() => onSelect(parent)}
+          className="flex min-w-0 flex-1 items-center gap-1.5 text-left"
+          title={parent || 'All backups'}
+        >
+          {parent === '' && <FolderOpen className="text-muted-foreground size-3.5 shrink-0" />}
+          <span className="min-w-0 flex-1 truncate">{node.label}</span>
+        </button>
+        <Badge variant="secondary" className="max-w-14 shrink-0 px-1.5 text-[11px] tabular-nums">
+          {node.count}
+        </Badge>
+      </div>
+      {isExpanded &&
+        node.children.map((child) => (
+          <FolderTree
+            key={child}
+            nodes={nodes}
+            parent={child}
+            selected={selected}
+            expanded={expanded}
+            onSelect={onSelect}
+            onToggle={onToggle}
+          />
+        ))}
+    </div>
+  );
 }
 
 function LoginView({
@@ -460,6 +533,7 @@ function Dashboard({
   const [refreshing, setRefreshing] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [selectedFolder, setSelectedFolder] = useState('');
+  const [expandedFolders, setExpandedFolders] = useState<Set<string>>(() => new Set());
   const [query, setQuery] = useState('');
   const [action, setAction] = useState<{ kind: ActionKind; backup: BackupEntry } | null>(null);
   const [deleteConfirm, setDeleteConfirm] = useState<BackupEntry | null>(null);
@@ -521,7 +595,32 @@ function Dashboard({
     else setAction({ kind, backup });
   };
 
-  const folderEntries = [...folders.values()].sort((a, b) => a.path.localeCompare(b.path));
+  const toggleFolder = useCallback((path: string) => {
+    setExpandedFolders((previous) => {
+      const next = new Set(previous);
+      if (next.has(path)) next.delete(path);
+      else next.add(path);
+      return next;
+    });
+  }, []);
+
+  // Selecting a folder reveals it in the tree (expand its ancestors) so the
+  // filter is never hiding the row the user just clicked.
+  const selectFolder = useCallback(
+    (path: string) => {
+      setSelectedFolder(path);
+      if (!path) return;
+      setExpandedFolders((previous) => {
+        const next = new Set(previous);
+        const segments = path.split('/');
+        next.add('');
+        for (let i = 1; i < segments.length; i += 1) next.add(segments.slice(0, i).join('/'));
+        next.add(path);
+        return next;
+      });
+    },
+    [],
+  );
 
   return (
     <div className="min-h-screen">
@@ -632,35 +731,47 @@ function Dashboard({
               />
             </section>
 
-            <section className="grid gap-6 lg:grid-cols-[280px_1fr]">
-              <Card className="h-fit">
-                <CardHeader>
-                  <CardTitle className="flex items-center gap-2 text-base">
-                    <FolderOpen className="size-4" /> Folders
-                  </CardTitle>
+            <section className="grid gap-6 lg:grid-cols-[280px_minmax(0,1fr)]">
+              <Card className="h-fit min-w-0 overflow-hidden">
+                <CardHeader className="gap-2">
+                  <div className="flex items-center justify-between gap-2">
+                    <CardTitle className="flex items-center gap-2 text-base">
+                      <FolderOpen className="size-4" /> Folders
+                    </CardTitle>
+                    <div className="flex shrink-0 gap-1">
+                      <Button
+                        variant="ghost"
+                        size="sm"
+                        className="h-7 px-2 text-xs"
+                        onClick={() => setExpandedFolders(new Set())}
+                      >
+                        Collapse
+                      </Button>
+                      <Button
+                        variant="ghost"
+                        size="sm"
+                        className="h-7 px-2 text-xs"
+                        onClick={() => setExpandedFolders(new Set(folders.keys()))}
+                      >
+                        Expand
+                      </Button>
+                    </div>
+                  </div>
                   <CardDescription>Backup names grouped by directory.</CardDescription>
                 </CardHeader>
-                <CardContent className="grid gap-1">
-                  {folderEntries.map((folder) => (
-                    <button
-                      key={folder.path || 'root'}
-                      type="button"
-                      onClick={() => setSelectedFolder(folder.path)}
-                      className={cn(
-                        'hover:bg-accent flex w-full items-center justify-between gap-2 rounded-md px-2 py-1.5 text-left text-sm transition-colors',
-                        selectedFolder === folder.path && 'bg-accent font-medium',
-                      )}
-                      style={{ paddingLeft: `${8 + folder.depth * 14}px` }}
-                    >
-                      <span className="flex min-w-0 items-center gap-1.5">
-                        {folder.depth > 0 && <ChevronRight className="text-muted-foreground size-3 shrink-0" />}
-                        <span className="truncate">{folder.label}</span>
-                      </span>
-                      <span className="bg-muted text-muted-foreground rounded-full px-2 py-0.5 text-xs tabular-nums">
-                        {folder.count}
-                      </span>
-                    </button>
-                  ))}
+                <CardContent className="min-w-0 overflow-hidden">
+                  {folders.size <= 1 ? (
+                    <div className="text-muted-foreground py-2 text-sm">No folders yet.</div>
+                  ) : (
+                    <FolderTree
+                      nodes={folders}
+                      parent=""
+                      selected={selectedFolder}
+                        expanded={expandedFolders}
+                      onSelect={selectFolder}
+                      onToggle={toggleFolder}
+                    />
+                  )}
                 </CardContent>
               </Card>
 
@@ -677,7 +788,7 @@ function Dashboard({
                           <button
                             type="button"
                             className="text-primary ml-2 underline-offset-2 hover:underline"
-                            onClick={() => setSelectedFolder('')}
+                            onClick={() => selectFolder('')}
                           >
                             Show all
                           </button>
