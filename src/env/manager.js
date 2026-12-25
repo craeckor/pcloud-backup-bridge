@@ -263,10 +263,20 @@ export class EnvManager {
     }
   }
 
+  /**
+   * Resolves the key file path the same way resolveEnvKey does, so the cache
+   * signature and the watcher stat the file that is actually used.
+   * `--key-file` wins, then PCB_ENV_KEY_FILE, then `.env.key` next to the file.
+   */
+  _keyFilePath(file) {
+    const envKeyFile = String(this.env.PCB_ENV_KEY_FILE || '').trim();
+    return resolve(this.keyFile || envKeyFile || defaultEnvKeyPath(file));
+  }
+
   _getKey(file, text, { forceReload = false } = {}) {
     if (this.envKeyOption) return this.envKeyOption;
 
-    const keyFile = this.keyFile || defaultEnvKeyPath(file);
+    const keyFile = this._keyFilePath(file);
     let fileSignature = 'none';
     try {
       const info = statSync(keyFile);
@@ -327,6 +337,17 @@ export class EnvManager {
         throw new AppError(`Cannot read env file ${file}: ${err.message}`, {
           status: 500,
           code: 'invalid_config',
+        });
+      }
+      // Only a missing file means "removed". A transient read failure (EACCES,
+      // EBUSY while an editor is mid-save on Windows) must not be treated as a
+      // removal: that unsets every key from this file and can apply a partial
+      // config. Rethrow so reload() rolls back and the watcher retries later.
+      if (err.code !== 'ENOENT') {
+        throw new AppError(`Cannot read env file ${file}: ${err.message}`, {
+          status: 500,
+          code: 'invalid_config',
+          cause: err,
         });
       }
       this.lastLoaded.delete(file);
@@ -545,6 +566,16 @@ export class EnvManager {
           } catch {
             // ignore
           }
+          // A transient watch error (inotify limit, network mount) used to
+          // disable live reload until restart. Re-attach once after a delay,
+          // unless the manager is shutting down.
+          if (!this._closed && !this._watchRetryTimer) {
+            this._watchRetryTimer = setTimeout(() => {
+              this._watchRetryTimer = null;
+              if (!this._closed) this.startWatching();
+            }, 5000);
+            this._watchRetryTimer.unref?.();
+          }
         });
         this.watchers.push(watcher);
       } catch {
@@ -586,12 +617,10 @@ export class EnvManager {
       // key must not leave values decrypted with the previous one, and when
       // `./.env` and `--env <other>` each have their own `.env.key`, checking
       // only the last one missed a rotation next to the first.
-      const envKeyFile = String(this.env.PCB_ENV_KEY_FILE || '').trim();
       const keyChanged = this.files.some((file) => {
-        // Mirror resolveEnvKey's order (--key-file, PCB_ENV_KEY_FILE, then
-        // .env.key next to the file). Missing PCB_ENV_KEY_FILE here meant a
-        // rotation of the configured key file was never noticed.
-        const keyPath = this.keyFile || envKeyFile || defaultEnvKeyPath(file);
+        // Same resolution as _getKey/resolveEnvKey, so the watcher and the key
+        // cache never disagree about which file was rotated.
+        const keyPath = this._keyFilePath(file);
         const seen = this.lastKeySignatures.get(keyPath);
         let signature = 'none';
         try {
@@ -631,6 +660,8 @@ export class EnvManager {
       }
     }
     this.watchers = [];
+    if (this._watchRetryTimer) clearTimeout(this._watchRetryTimer);
+    this._watchRetryTimer = null;
     this.listeners.clear();
   }
 }

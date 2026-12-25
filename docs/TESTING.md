@@ -81,7 +81,8 @@ in the mock so the suite protects it.
 | `oauth.test.js` | `parseRedirectInput` across pasted input shapes, redirect-host validation |
 | `progress.test.js` | bar rendering, TTY gating, throttling, `formatDuration` |
 | `backpressure.test.js` | `ReadableStreamFrom` is `pull`-based (the RAM bug) |
-| `client.test.js` | download timeouts bound headers only; SSRF-safe download URLs |
+| `client.test.js` | download timeouts bound headers only; SSRF-safe download URLs; credentialed requests refuse redirects |
+| `packaging.test.js` | `.dockerignore`/`Dockerfile`/`package.json` never ship a nested `.env` |
 | `serve.test.js` | real `serve` lifecycle over HTTP; SIGTERM shutdown |
 | `integration/real-pcloud.test.js` | **real pCloud**, opt-in: 10.11 GiB round trip |
 

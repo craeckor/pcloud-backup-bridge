@@ -295,9 +295,15 @@ Naive concatenation of `path: "@evil.com/x"` yields
 `https://cdn.pcloud.com@evil.com/x`, whose authority is `evil.com`; `//evil.com`
 does the same via protocol-relative syntax. The host must be `pcloud.com` or a
 subdomain of `pcloud.com`/`pcloudcdn.com` (or loopback **only** when the API
-host itself is loopback, and only a loopback address — accepting any IPv4 there
-turned a hostile `getfilelink` reply into SSRF against `169.254.169.254` and
-friends), and the path must be a plain absolute path.
+host itself is loopback, and only the *same* `host:port` — accepting any IPv4
+there turned a hostile `getfilelink` reply into SSRF against `169.254.169.254`
+and friends, and accepting any loopback port let it probe another local
+service), and the path must be a plain absolute path.
+
+Every other credentialed request (`call`, `_postLogin`, `uploadFile`,
+`exchangeCode`'s `retryFetch`) uses `redirect: 'manual'` and treats a 3xx as an
+error: `fetch` would otherwise replay a token (query), password (body), backup
+(upload body) or client secret (query) to whatever host answered.
 
 ### 29. `maxUploadBytes = 0` is a Content-Length ceiling, not a disk budget
 
@@ -429,8 +435,10 @@ ceiling by `metadataConcurrency`. No format or key-derivation change.
 ### 40. `/health` exposes liveness, not configuration
 
 The endpoint is unauthenticated. It omits the backup folder, API host, and
-internal error detail, answers only `GET`/`HEAD`, and does not consume a
-concurrency slot (so traffic cannot make the container look unhealthy).
+internal error detail (`upstream.lastError` carries only its timestamp and
+code, never the free-form message), answers only `GET`/`HEAD`, and does not
+consume a concurrency slot (so traffic cannot make the container look
+unhealthy).
 
 ---
 

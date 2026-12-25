@@ -119,7 +119,16 @@ function parseArgs(argv) {
     } else if (arg.startsWith('--')) {
       const eq = arg.indexOf('=');
       if (eq > 2) {
-        flags[arg.slice(2, eq)] = arg.slice(eq + 1);
+        const key = arg.slice(2, eq);
+        const value = arg.slice(eq + 1);
+        // `--prune=false` used to store the string 'false', which is truthy and
+        // enabled the flag. Parse explicit boolean values for BOOLEAN_FLAGS.
+        if (BOOLEAN_FLAGS.has(key)) {
+          const lower = value.trim().toLowerCase();
+          flags[key] = ['1', 'true', 'yes', 'on'].includes(lower);
+        } else {
+          flags[key] = value;
+        }
       } else {
         const key = arg.slice(2);
         if (BOOLEAN_FLAGS.has(key)) {

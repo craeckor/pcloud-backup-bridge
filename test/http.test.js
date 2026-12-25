@@ -713,6 +713,10 @@ test('health returns 503 when the pCloud credential is rejected', async () => {
     assert.equal(res.json.status, 'error');
     assert.equal(res.json.upstream.authFailed, true);
     assert.match(res.json.reasons[0], /credential/);
+    // The public endpoint carries the error code and timestamp only: the
+    // message is free-form upstream text.
+    assert.equal(res.json.upstream.lastError.message, undefined);
+    assert.equal(res.json.upstream.lastError.code, 'pcloud_auth_failed');
   } finally {
     await ctx.close();
   }

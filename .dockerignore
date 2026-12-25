@@ -1,11 +1,17 @@
 # Keep credentials, plaintext spools, and test fixtures out of the build context.
+# These patterns are nested (`**`) as well as rooted: a local `bin/.env` was
+# previously copied into the image by `COPY bin ./bin`.
 .git
-.env
-.env.*
-.env.key
-*.env.key
-!.env.example
-/test-upload/
+**/.git
+**/.env
+**/.env.*
+**/.env.key
+**/*.env.key
+!**/.env.example
+**/test-upload/
+**/spool/
+**/config/
+**/scripts/
 /spool/
 /config/
 /scripts/

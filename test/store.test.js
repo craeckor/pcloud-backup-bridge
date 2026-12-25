@@ -1397,6 +1397,47 @@ test('retention plan refuses a rule-less policy like apply does', async () => {
   }
 });
 
+test('uploads send nopartial=1 so a broken connection cannot leave a partial object', async () => {
+  const { mock, store } = await setup();
+  try {
+    await store.upload({ name: 'np.bin', body: Readable.from([Buffer.from('x')]), size: 1 });
+    assert.equal(mock.lastUploadFields.nopartial, '1');
+  } finally {
+    await mock.close();
+  }
+});
+
+test('a rejected upload clears a cached session token like call() does', async () => {
+  const mock = await new MockPCloud({ auth: 'session-1', tfaSecret: 'JBSWY3DPEHPK3PXP' }).listen();
+  try {
+    const client = new PCloudClient({
+      apiHost: `http://${mock.host}`,
+      username: 'user',
+      password: 'pass',
+      tfaSecret: 'JBSWY3DPEHPK3PXP',
+      logger: silentLogger,
+      retryBaseDelayMs: 1,
+    });
+    await client.userinfo();
+    assert.ok(client._authToken);
+    // pCloud rejects the upload with an auth error; the cached token must be dropped.
+    mock.failNext = { method: 'uploadfile', result: 2094, times: 1 };
+    await assert.rejects(
+      () =>
+        client.uploadFile({
+          folderid: 0,
+          filename: 'x.bin',
+          body: Readable.from([Buffer.from('x')]),
+          size: 1,
+        }),
+      (err) => err.code === 'pcloud_auth_failed',
+    );
+    assert.equal(client._authToken, '', 'the rejected session token must not stay cached');
+  } finally {
+    await mock.close();
+  }
+});
+
 test('an OAuth token rejection keeps reporting auth failure on later calls', async () => {
   // _invalidateAuth used to clear the cached token unconditionally. With an
   // OAuth token and no username/password the next call then failed inside

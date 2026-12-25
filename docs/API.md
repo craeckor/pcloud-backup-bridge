@@ -77,9 +77,14 @@ Returns a frozen-shape object:
   health:  { staleAfterMs },
   retention:{ keepLast, keepDays, keepDaily, keepWeekly, keepMonthly },
   log:     { level, format },
-  upload:  { chunkSize, concurrency, retries }
+  metadataConcurrency,
+  upload:  { chunkSize, retries }
 }
 ```
+
+`apiHostExplicit` is also set: true when `PCLOUD_API_HOST` or `PCLOUD_LOCATION`
+chose the host, false when the US host is only the fallback (the OAuth flows use
+that to prefer the redirect's `hostname`/`locationid`).
 
 **`scheme`** exists because `PCLOUD_API_HOST` may carry `http://` (local proxies,
 tests). `apiHost` is stored without the scheme and re-prefixed where needed.
@@ -233,6 +238,10 @@ GETs `/{method}?{params}` and returns the parsed JSON when `result === 0`.
   `min(base * 2^(n-1), 8000)` with equal jitter.
 - **Never retries** `pcloud_auth_failed` or a `2xxx`/`3xxx` result — a rejected
   credential or an invalid operation only gets slower by retrying.
+- Sends `redirect: 'manual'` and refuses any 3xx: the URL carries the token, so
+  following a redirect would replay it to the redirect target. The same holds
+  for `_postLogin` (password / 2FA code in the body), `uploadFile` (backup
+  bytes in the body) and the OAuth `retryFetch` (client secret + code).
 - Records success/failure on `health`.
 
 ### Thin wrappers
@@ -242,16 +251,26 @@ GETs `/{method}?{params}` and returns the parsed JSON when `result === 0`.
 `deleteFile`, `stat`, `checksumFile`, `getFileLink`,
 `listRevisions`.
 
-### `uploadFile({ folderid, filename, body, size, mtime?, renameIfExists?, progressHash?, timeoutMs? })`
+### `uploadFile({ folderid, filename, body, size, mtime?, renameIfExists?, noPartial?, progressHash?, timeoutMs?, signal? })`
 
 Multipart upload.
 
 **`size` is mandatory.** Without it the method throws rather than sending a
-chunked body, because pCloud answers those with HTTP 501. The computed
-`Content-Length` includes the multipart preamble, file header and epilogue.
+chunked body, because the live endpoint answers those with HTTP 501 (the public
+upload docs allow omitting `Content-Length`; this is an observed endpoint
+quirk). The computed `Content-Length` includes the multipart preamble, file
+header and epilogue.
+
+`noPartial` defaults to `true` and sends `nopartial=1`, so a connection that
+drops mid-upload does not leave a truncated object under the backup name
+(docs.pcloud.com/methods/file/uploadfile.html).
 
 `timeoutMs` defaults to `0` (no timeout) — uploads may legitimately take a long
-time.
+time. `signal` aborts an upload when the requesting client disconnects.
+
+A rejected upload that is an upstream credential failure (`pcloud_auth_failed`)
+also drops the cached token, so username/password can re-authenticate on the
+next request — same as `call()`.
 
 ### `downloadFile(fileid, { headersTimeoutMs? }) → { stream, contentLength, url }`
 
@@ -300,8 +319,10 @@ timer is `unref()`'d.
 No listener at all. The user registers `http://localhost` as the app's redirect
 URI, approves in their own browser, and pastes the resulting URL back.
 
-`redirectUri` defaults to `'http://localhost'` — **exactly** that. pCloud rejects
-`http://localhost/` (trailing slash) and `http://localhost:8080` (port).
+`redirectUri` defaults to `'http://localhost'` — **exactly** that. The pCloud
+authorize docs only require it to match the app registration; live pCloud
+rejects `http://localhost/` (trailing slash) and `http://localhost:8080` (port)
+for `login-manual`, so those are observed constraints, not documented ones.
 
 **State handling:** state is only validated when *this invocation* produced the
 URL. Passing `code` up front means there is no prior state to compare against, so

@@ -209,10 +209,12 @@ equal-length padded buffers, accepting either `Authorization: Bearer <t>` or
 `X-API-Token: <t>`. `serve` refuses to start without it — an unauthenticated
 bridge would expose every backup.
 
-**pCloud has no refresh tokens.** The token simply expires (365 days default,
-730 max) or dies after 31 days unused. Every API call resets the inactivity
-timer, so a running bridge keeps its own token alive. Renewal is a manual
-`pcloud-backup login`. See `pcloud-backup token`.
+**pCloud has no refresh tokens.** Per the official OAuth 2.0 docs, OAuth
+`access_token`s do not expire (though pCloud can still reject/revoke one, e.g.
+result `2094`/`2095`). Session tokens from `/login` are live-observed to expire
+after 365 days (730 max) or 31 days unused; every API call resets the
+inactivity timer, so a running bridge keeps its own token alive. Renewal is a
+manual `pcloud-backup login`. See `pcloud-backup token`.
 
 ### Configuration and encrypted `.env`
 

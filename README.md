@@ -115,7 +115,9 @@ values undecryptable. Restore the key, or pass `--force` to accept it.
 ## Getting a pCloud token
 
 You need a bearer token (or username/password). The token is the recommended
-option because it can be revoked independently of your password.
+option because it is separate from your password (and pCloud can revoke a token
+independently in the web UI; note OAuth tokens cannot be revoked via the API, see
+[Revoking a token](#revoking-a-token)).
 
 ### Option A — OAuth code flow with a local listener (default)
 
@@ -156,7 +158,8 @@ locally** — no port is allocated and no server is started.
    http://localhost
    ```
 
-   (no trailing slash, no port — pCloud rejects anything else)
+   (no trailing slash, no port — live-verified; the pCloud docs only require
+   the URI to match the app registration)
 
 2. Run:
 
@@ -243,37 +246,44 @@ After approving, the token is in the URL fragment (`#access_token=...`).
 **pCloud has no refresh tokens.** There is no `refresh_token`, no
 `grant_type=refresh_token`, and no `offline_access` scope anywhere in the API —
 verified against the docs for `authorize`, `oauth2_token`, `authentication`,
-`global_parameters`, `listtokens` and `logout`. An OAuth bearer token is simply
-valid until it expires, and then you must run the authorization flow again.
+`global_parameters`, `listtokens` and `logout`. If a token stops working, run
+the authorization flow again.
 
 ### How long a token lasts
 
-Two independent clocks apply (from the global parameters `authexpire` and
-`authinactiveexpire`):
+pCloud documents two token kinds with different lifetimes:
 
-| Clock | Default | Maximum | Reset by |
+- **OAuth `access_token`** (from `login` / `login-manual`): the official OAuth
+  2.0 page says "With the current implementation the access tokens given from
+  pCloud API **do not expire**." In practice an access token can still be
+  revoked or rejected by pCloud (for example result `2094`/`2095`), in which
+  case re-authorize.
+- **Session `auth` token** (from `login-password`, i.e. `/login` + `/tfa_login`):
+  the `authexpire` / `authinactiveexpire` parameters apply.
+
+| Clock (session tokens) | Default | Maximum | Reset by |
 | --- | --- | --- | --- |
 | Absolute lifetime | **365 days** | 730 days | never |
 | Inactive expiry | **31 days** | 62 days | **every API call** |
 
-The inactive clock is the one that matters in practice. A bridge that polls
-pCloud regularly — or simply uploads backups on a schedule — resets it on every
-request, so it never fires. A bridge that sits completely idle for 31 days will
-find its token dead.
+These expiry values are live-verified behaviour for session tokens, not a
+documented guarantee. The inactive clock is the one that matters in practice: a
+bridge that calls pCloud regularly resets it on every request, so it never
+fires. A bridge that sits completely idle for 31 days will find its token dead.
 
 ### What this means for you
 
 - **A permanently running bridge does not need re-login.** As long as it makes
-  at least one API call every 31 days, only the 365-day absolute limit applies.
-- **Plan for one re-authorization per year.** Put a calendar reminder in, or
-  watch for the error below.
+  at least one API call every 31 days, only the absolute limit applies.
+- **Plan for one re-authorization per year** if you use a session token. Put a
+  calendar reminder in, or watch for the error below.
 - **You cannot extend the lifetime of an existing token.** `authexpire` only
-  applies when a token is *created*, and only for `getauth` logins — the OAuth
-  `oauth2_token` response does not accept it and returns no `expires_in`.
+  applies when a token is *created*; the OAuth `oauth2_token` response does not
+  accept it and returns no `expires_in`.
 - **Expiry dates are not readable for OAuth tokens.** `listtokens` returns
-  `created`, `expires` and `expires_inactive`, but it only accepts legacy `auth`
-  tokens; an OAuth bearer token gets `1000 Log in required`. `pcloud-backup token`
-  reports this honestly rather than guessing.
+  `created`, `expires` and `expires_inactive` for legacy `auth` tokens; an
+  OAuth bearer token has been observed to get `1000 Log in required`.
+  `pcloud-backup token` reports the actual result rather than guessing.
 
 ### When the token expires
 
@@ -416,7 +426,7 @@ full list.
 | `PCLOUD_FOLDER_CACHE_ENTRIES` | `2048` | Folder-id cache size, max `1000000` |
 | `PCLOUD_UPLOAD_CHUNK_SIZE` | `8388608` | Cipher chunk size, 64 KiB–64 MiB |
 | `PCLOUD_METADATA_CONCURRENCY` | `8` | Parallel pCloud calls during listing and retention, 1–64 |
-| `PCLOUD_UPLOAD_RETRIES` | `3` | Retries for a transient pCloud failure, 0–20 |
+| `PCLOUD_UPLOAD_RETRIES` | `3` | Retries for a transient pCloud API-call failure (listing, stat, delete, …), 0–20; a backup upload is not retried automatically because a replay would need the whole body again |
 | `BACKUP_KEEP_LAST` | `0` | Retention default |
 | `BACKUP_KEEP_DAYS` | `0` | Retention default |
 | `BACKUP_KEEP_DAILY` | `0` | Retention default |
@@ -503,7 +513,8 @@ other request — and `/health` from a public address — still logs at `info`.
 ```
 
 Because this endpoint is unauthenticated, it does not expose the configured
-backup folder, API host, or internal error details; use the authenticated
+backup folder, API host, or internal error details; `upstream.lastError` carries
+only its timestamp and code, never the free-form message. Use the authenticated
 `GET /api/v1/info` for the configuration.
 
 | `status` | HTTP | Meaning |
@@ -534,8 +545,7 @@ Example failure:
     "authFailed": true,
     "lastError": {
       "at": "2026-11-28T18:37:53.918Z",
-      "code": "pcloud_auth_failed",
-      "message": "pCloud rejected the configured credential (Invalid 'access_token' provided.)..."
+      "code": "pcloud_auth_failed"
     }
   }
 }

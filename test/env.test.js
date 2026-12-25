@@ -274,6 +274,33 @@ test('EnvManager encrypts plaintext values on load and on reload', async () => {
   }
 });
 
+test('rotating a PCB_ENV_KEY_FILE key is picked up on reload, not served from cache', () => {
+  const dir = tempDir();
+  try {
+    const envFile = join(dir, '.env');
+    const keyFile = join(dir, 'custom.key');
+    const first = generateEnvKey();
+    const second = generateEnvKey();
+    const writeKey = (key) =>
+      writeFileSync(keyFile, `PCB_ENV_PUBLIC_KEY=${key.publicKey}\nPCB_ENV_PRIVATE_KEY=${key.privateKey}\n`);
+    writeKey(first);
+    writeFileSync(envFile, `PCLOUD_AUTH=${encryptEnvValue('one', first.publicKey)}\n`);
+    const env = { PCB_ENV_KEY_FILE: keyFile };
+    const manager = new EnvManager({ path: envFile, env, encryptPlaintext: false });
+    manager.load();
+    assert.equal(env.PCLOUD_AUTH, 'one');
+
+    // Rotate the key file and re-encrypt the value under the new key.
+    writeKey(second);
+    writeFileSync(envFile, `PCLOUD_AUTH=${encryptEnvValue('two', second.publicKey)}\n`);
+    manager.reload();
+    assert.equal(env.PCLOUD_AUTH, 'two');
+    manager.close();
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test('EnvManager reloads and invokes listeners when the watched file changes', async () => {
   const dir = tempDir();
   const prevCwd = process.cwd();

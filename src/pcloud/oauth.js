@@ -29,8 +29,23 @@ async function retryFetch(url, { attempts = 3, baseDelayMs = 500 } = {}) {
   let lastErr;
   for (let attempt = 0; attempt < attempts; attempt += 1) {
     try {
-      return await fetch(url, { headers: { Accept: 'application/json' } });
+      const res = await fetch(url, {
+        headers: { Accept: 'application/json' },
+        // The URL carries client_secret and the authorization code. Following
+        // a redirect would send both to the redirect target.
+        redirect: 'manual',
+      });
+      if (res.status >= 300 && res.status < 400) {
+        await res.body?.cancel?.().catch(() => {});
+        throw upstreamError(
+          `OAuth token exchange was redirected (HTTP ${res.status}); refusing to follow it`,
+          { status: res.status, redirect: true },
+        );
+      }
+      return res;
     } catch (err) {
+      // A refused redirect is not transient; retrying would replay it.
+      if (err instanceof AppError) throw err;
       lastErr = err;
       if (attempt === attempts - 1) break;
       await new Promise((resolve) => setTimeout(resolve, baseDelayMs * 2 ** attempt));

@@ -65,11 +65,18 @@ export function createApp({ config = loadConfig(), logger, fetchImpl } = {}) {
   const applyConfig = (nextConfig) => {
     if (!nextConfig) return;
     const previous = config;
+    // Anything that changes which credential/endpoint the client uses clears
+    // the sticky auth-failure state on /health: changing authParam (a session
+    // token moved into PCLOUD_AUTH), the API host/location or the scheme can
+    // fix a rejected credential without the token string itself changing.
     const credentialsChanged =
       (nextConfig.auth || '') !== (previous.auth || '') ||
       (nextConfig.username || '') !== (previous.username || '') ||
       (nextConfig.password || '') !== (previous.password || '') ||
-      (nextConfig.tfaSecret || '') !== (previous.tfaSecret || '');
+      (nextConfig.tfaSecret || '') !== (previous.tfaSecret || '') ||
+      (nextConfig.authParam || '') !== (previous.authParam || '') ||
+      (nextConfig.apiHost || '') !== (previous.apiHost || '') ||
+      (nextConfig.scheme || '') !== (previous.scheme || '');
     Object.assign(previous, nextConfig);
     client.updateConfig({
       apiHost: previous.scheme ? `${previous.scheme}://${previous.apiHost}` : previous.apiHost,

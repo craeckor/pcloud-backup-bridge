@@ -181,7 +181,9 @@ disagree, CONTRIBUTING.md is authoritative and this list is stale.
     `client.downloadUrl()` is the single place that turns a `getfilelink`
     response into a URL, and it rejects any host containing `@ / \ ? #` and any
     path that is not a plain absolute path. Concatenating `@evil.com/x` onto the
-    pCloud host produces a URL whose authority is `evil.com`.
+    pCloud host produces a URL whose authority is `evil.com`. All other
+    credentialed requests (`call`, `_postLogin`, `uploadFile`, OAuth
+    `retryFetch`) send `redirect: 'manual'` and refuse a 3xx.
 22. **`maxUploadBytes = 0` is a Content-Length ceiling, not a disk budget.**
     An unknown-size upload still spools through `DEFAULT_MAX_SPOOL_BYTES`
     (16 GiB) so one client cannot fill the temp filesystem before the first byte

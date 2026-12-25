@@ -10,7 +10,9 @@ WORKDIR /app
 # No runtime dependencies, so only the sources need to be copied.
 COPY package.json ./
 COPY src ./src
-COPY bin ./bin
+# Copy the single CLI entry point, not the whole directory: a local `bin/.env`
+# must never reach the image even if `.dockerignore` were bypassed.
+COPY bin/pcloud-backup.js ./bin/pcloud-backup.js
 
 ENV NODE_ENV=production \
     BRIDGE_HOST=0.0.0.0 \

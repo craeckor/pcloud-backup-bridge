@@ -199,23 +199,25 @@ function nonceFor(baseNonce, counter) {
   return nonce;
 }
 
-function seal(key, nonce, aad, plaintext) {
+function seal(key, nonce, aad, plaintext, out) {
   const cipher = createCipheriv(ALGORITHM, key, nonce, { authTagLength: TAG_LENGTH });
   cipher.setAAD(aad);
   // One preallocated output buffer (ciphertext + tag) instead of two concats
   // per chunk. With 64 MiB chunks and 32 concurrent uploads the extra copies
-  // were several GiB of transient allocation.
-  const out = Buffer.allocUnsafe(plaintext.length + TAG_LENGTH);
+  // were several GiB of transient allocation. When `out` is supplied (a frame
+  // buffer with room for the 5-byte header) the sealed bytes are written into
+  // it directly, so a data frame costs one allocation, not two.
+  const target = out ?? Buffer.allocUnsafe(plaintext.length + TAG_LENGTH);
   const first = cipher.update(plaintext);
-  first.copy(out, 0);
+  first.copy(target, 0);
   let offset = first.length;
   const rest = cipher.final();
   if (rest.length) {
-    rest.copy(out, offset);
+    rest.copy(target, offset);
     offset += rest.length;
   }
-  cipher.getAuthTag().copy(out, offset);
-  return out;
+  cipher.getAuthTag().copy(target, offset);
+  return target;
 }
 
 function open(key, nonce, aad, ciphertext) {
@@ -332,9 +334,16 @@ export function encryptStream(source, options = {}) {
       // terminator's nonce, and GCM nonce reuse leaks the auth key.
       assertCounterAvailable(counter);
       const block = staging.subarray(0, length);
-      const sealed = seal(key, nonceFor(baseNonce, counter), header, block);
+      // Layout: type(1) + len(4) + ciphertext + tag(16), written into one
+      // preallocated frame buffer (same bytes as frame(CHUNK_DATA, seal(...))
+      // produced, without the extra full-chunk Buffer.concat copy).
+      const sealedLength = length + TAG_LENGTH;
+      const out = Buffer.allocUnsafe(5 + sealedLength);
+      out.writeUInt8(CHUNK_DATA, 0);
+      out.writeUInt32BE(sealedLength, 1);
+      seal(key, nonceFor(baseNonce, counter), header, block, out.subarray(5));
       counter += 1;
-      return frame(CHUNK_DATA, sealed);
+      return out;
     };
 
     for await (const chunk of source) {

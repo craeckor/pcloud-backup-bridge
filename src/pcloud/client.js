@@ -282,10 +282,20 @@ export class PCloudClient {
           Accept: 'application/json',
         },
         body: body.toString(),
+        // Never follow a redirect here: the body carries the password and the
+        // 2FA code, and `fetch` would replay it to whatever host answered.
+        redirect: 'manual',
         signal: AbortSignal.timeout(DEFAULT_TIMEOUT_MS),
       });
     } catch (err) {
       throw upstreamError(`pCloud ${method} request failed: ${redactMessage(err, true)}`, { method });
+    }
+    if (res.status >= 300 && res.status < 400) {
+      await res.body?.cancel?.().catch(() => {});
+      throw upstreamError(`pCloud ${method} answered with a redirect (HTTP ${res.status}); refusing to follow it`, {
+        method,
+        status: res.status,
+      });
     }
     const text = await readResponseText(res);
     const payload = parseJsonPayload(text);
@@ -515,8 +525,20 @@ export class PCloudClient {
         const res = await this.fetch(url, {
           method: 'GET',
           headers: { Accept: 'application/json' },
+          // The URL carries the token in its query string. Following a
+          // redirect would replay that credential to the redirect target (a
+          // compromised/MITM'd response could point anywhere).
+          redirect: 'manual',
           signal: timeoutMs ? AbortSignal.timeout(timeoutMs) : undefined,
         });
+        if (res.status >= 300 && res.status < 400) {
+          await res.body?.cancel?.().catch(() => {});
+          throw upstreamError(`pCloud answered ${method} with a redirect (HTTP ${res.status}); refusing to follow it`, {
+            method,
+            status: res.status,
+            retryable: false,
+          });
+        }
         const text = await readResponseText(res);
         const payload = parseJsonPayload(text);
         if (!payload) {
@@ -554,6 +576,11 @@ export class PCloudClient {
           // Classified from a pCloud result code: retryability was already
           // decided above, so a non-transient result (3xxx, 2008, ...) must
           // not sneak back in just because its HTTP status is >= 500.
+          this.health?.recordFailure(err, method);
+          throw err;
+        }
+        if (err instanceof AppError && err.details?.retryable === false) {
+          // A refused redirect is not transient: retrying would just replay it.
           this.health?.recordFailure(err, method);
           throw err;
         }
@@ -660,6 +687,7 @@ export class PCloudClient {
     size,
     mtime,
     renameIfExists = false,
+    noPartial = true,
     progressHash,
     timeoutMs = UPLOAD_TIMEOUT_MS,
     signal,
@@ -672,6 +700,11 @@ export class PCloudClient {
     const fields = { folderid: String(folderid) };
     if (mtime) fields.mtime = String(mtime);
     if (renameIfExists) fields.renameifexists = '1';
+    // docs.pcloud.com/methods/file/uploadfile.html: with nopartial set a
+    // partially uploaded file is not saved when the connection breaks. Without
+    // it a dropped connection can leave a truncated object under the backup
+    // name, which a later listing/retention/restore would treat as a real backup.
+    if (noPartial) fields.nopartial = '1';
     if (progressHash) fields.progresshash = progressHash;
 
     const preamble = Buffer.from(
@@ -717,6 +750,9 @@ export class PCloudClient {
       headers,
       body: ReadableStreamFrom(multipart()),
       duplex: 'half',
+      // The URL carries the token and the body carries the backup. A redirect
+      // would replay both to another host, so it is refused, not followed.
+      redirect: 'manual',
       // A caller-provided signal aborts the upload when the requesting client
       // disconnects, so an abandoned upload cannot hold a concurrency slot and
       // plaintext spool forever. timeoutMs remains an optional hard deadline.
@@ -735,6 +771,15 @@ export class PCloudClient {
       if (!signal?.aborted) this.health?.recordFailure(wrapped, 'uploadfile');
       throw wrapped;
     }
+    if (res.status >= 300 && res.status < 400) {
+      await res.body?.cancel?.().catch(() => {});
+      const wrapped = upstreamError(
+        `pCloud answered uploadfile with a redirect (HTTP ${res.status}); refusing to follow it`,
+        { method: 'uploadfile', status: res.status },
+      );
+      this.health?.recordFailure(wrapped, 'uploadfile');
+      throw wrapped;
+    }
     const text = await readResponseText(res);
     const payload = parseJsonPayload(text);
     if (!payload) {
@@ -751,6 +796,11 @@ export class PCloudClient {
       // go through call().
       const err = fromPCloud(payload, 'uploadfile');
       this.health?.recordFailure(err, 'uploadfile');
+      // `call()` drops a rejected credential so username/password can
+      // re-authenticate on the next request. Uploads must do the same, or an
+      // expired session token left uploads failing until a restart while
+      // listing/downloading recovered on their own.
+      if (err.code === 'pcloud_auth_failed') this._invalidateAuth();
       throw err;
     }
     this.health?.recordSuccess('uploadfile');
@@ -777,6 +827,11 @@ export class PCloudClient {
     // pCloud download hosts are pcloud.com/pcloudcdn.com (and the local mock is
     // on loopback when the API host itself is loopback).
     const hostname = host.replace(/:\d+$/, '').toLowerCase();
+    // Real pCloud CDN hosts always use https. A plain-http client scheme
+    // (loopback proxy/test or PCLOUD_ALLOW_INSECURE_HTTP) must not downgrade a
+    // pCloud CDN download to cleartext; only the loopback mock keeps http.
+    const isPCloudCdn = hostname === 'pcloud.com' || hostname.endsWith('.pcloud.com') || hostname.endsWith('.pcloudcdn.com');
+    const downloadScheme = isPCloudCdn ? 'https' : this.scheme;
     const isLoopbackHost =
       hostname === 'localhost' ||
       hostname === '::1' ||
@@ -794,12 +849,14 @@ export class PCloudClient {
       apiHostname === '::1' ||
       apiHostname === '[::1]' ||
       /^127(\.\d{1,3}){3}$/.test(apiHostname);
-    // The mock exception must be loopback-to-loopback. Any other IPv4 (for
-    // example 169.254.169.254 metadata or 10.x.x.x) is not a pCloud download
-    // host and must be refused, or a hostile getfilelink response becomes an
-    // SSRF against the host's internal network.
-    const mockLoopback = isLocalApi && isLoopbackHost;
-    const isPCloud = hostname === 'pcloud.com' || hostname.endsWith('.pcloud.com') || hostname.endsWith('.pcloudcdn.com');
+    // The mock exception must be loopback-to-loopback and the *same* loopback
+    // endpoint as the configured API host: accepting any 127.0.0.1 port would
+    // let a hostile getfilelink response probe another local service (or a
+    // local proxy's admin port). Any non-loopback IP (169.254.169.254 metadata,
+    // 10.x.x.x) is refused outright.
+    const mockLoopback =
+      isLocalApi && isLoopbackHost && host.toLowerCase() === String(this.apiHost || '').toLowerCase();
+    const isPCloud = isPCloudCdn;
     if (!isPCloud && !mockLoopback) {
       throw upstreamError('pCloud returned a download host outside pcloud.com', { fileid });
     }
@@ -809,7 +866,7 @@ export class PCloudClient {
     if (typeof path !== 'string' || !path.startsWith('/') || path.startsWith('//')) {
       throw upstreamError('pCloud returned a malformed download path', { fileid });
     }
-    return `${this.scheme}://${host}${path}`;
+    return `${downloadScheme}://${host}${path}`;
   }
 
   /**
@@ -918,7 +975,11 @@ export function ReadableStreamFrom(iterable) {
           controller.close();
           return;
         }
-        controller.enqueue(new Uint8Array(value));
+        // A Buffer already is a Uint8Array. Wrapping it in `new Uint8Array(value)`
+        // copied every chunk (up to 64 MiB each). Every producer here yields a
+        // fresh buffer that is not mutated or reused after being yielded, so the
+        // view can be enqueued directly.
+        controller.enqueue(value instanceof Uint8Array ? value : new Uint8Array(value));
       } catch (err) {
         controller.error(err);
       }

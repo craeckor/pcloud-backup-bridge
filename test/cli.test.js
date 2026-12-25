@@ -575,6 +575,33 @@ test('CLI: boolean flags do not swallow positional arguments', async () => {
   }
 });
 
+test('CLI: a boolean flag given =false is not treated as enabled', async () => {
+  const h = await startCliHarness();
+  try {
+    for (let i = 0; i < 3; i += 1) {
+      const src = await h.write(`bf-${i}.bin`, Buffer.from(`bf-${i}`));
+      assert.equal((await h.run(['upload', src, '--name', `db/bf-${i}.bin`, '--json'])).code, 0);
+    }
+    // --prune=false must NOT prune (it used to be a truthy string 'false').
+    const src = await h.write('bf-new.bin', Buffer.from('new'));
+    const up = await h.run([
+      'upload', src, '--name', 'db/bf-new.bin',
+      '--prune=false', '--keep-last=1', '--json',
+    ]);
+    assert.equal(up.code, 0, up.stderr);
+    assert.equal(JSON.parse(up.stdout).pruned, undefined);
+    const listed = JSON.parse((await h.run(['list', '--json'])).stdout);
+    assert.equal(listed.backups.length, 4, 'nothing may be pruned when --prune=false');
+
+    // --dry-run=false must actually apply retention.
+    const dry = await h.run(['retention', '--keep-last', '1', '--dry-run=false', '--json']);
+    assert.equal(dry.code, 0, dry.stderr);
+    assert.equal(JSON.parse(dry.stdout).dryRun, false);
+  } finally {
+    await h.close();
+  }
+});
+
 test('CLI: global options may appear before the command', async () => {
   const h = await startCliHarness();
   try {

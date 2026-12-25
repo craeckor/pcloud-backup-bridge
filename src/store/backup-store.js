@@ -488,10 +488,11 @@ export class BackupStore {
       }
     } catch (err) {
       // A folder deleted or renamed in pCloud while the bridge is running
-      // leaves a stale id in the cache. pCloud answers 2005/2002/2004; drop
-      // the stale subtree and resolve once more instead of failing every
-      // upload. (2002 is documented for createfolderifnotexists when a parent
-      // component no longer exists.)
+      // leaves a stale id in the cache. Drop the stale subtree and resolve once
+      // more instead of failing every upload. `2002` is documented for
+      // createfolderifnotexists (parent component no longer exists); `2004`
+      // and `2005` are live-observed responses when a cached parent was
+      // removed (docs list them for createfolder, not createfolderifnotexists).
       if (!retried && ['pcloud_2005', 'pcloud_2004', 'pcloud_2002'].includes(err?.code)) {
         this._invalidateFolderTree(clean);
         return this.ensureFolder(path, { retried: true });
@@ -648,11 +649,17 @@ export class BackupStore {
     // through to the header metadata below; neither can report a size the
     // writer did not produce.
     let footer = {};
-    try {
-      const tail = await this._fetchRange(entry.fileid, Math.max(0, entry.size - FOOTER_PROBE_BYTES), entry.size - 1);
-      footer = await readContainerFooter(tail, header, { ...this._decryptOptions(), key });
-    } catch (err) {
-      this.logger?.debug('Could not read container footer', { id: entry.fileid, message: err.message });
+    if (Number.isFinite(entry.size) && entry.size > 0) {
+      try {
+        const tail = await this._fetchRange(
+          entry.fileid,
+          Math.max(0, entry.size - FOOTER_PROBE_BYTES),
+          entry.size - 1,
+        );
+        footer = await readContainerFooter(tail, header, { ...this._decryptOptions(), key });
+      } catch (err) {
+        this.logger?.debug('Could not read container footer', { id: entry.fileid, message: err.message });
+      }
     }
 
     const result = {
@@ -723,22 +730,25 @@ export class BackupStore {
     // ignores Range and we read forward from the start of a 1 GiB object) is
     // never killed, while a dead socket releases the concurrency slot.
     const reader = res.body.getReader();
-    const chunks = [];
+    const wanted = Math.max(0, end - start + 1);
+    // Copy into a single preallocated buffer instead of collecting chunks and
+    // concatenating them (which held both the chunk list and the joined copy).
+    const out = Buffer.allocUnsafe(wanted);
     let total = 0;
-    const wanted = end - start + 1;
     try {
       while (total < wanted) {
         arm(`no data for ${headersTimeoutMs}ms while reading object range`);
         const { value, done } = await reader.read();
         if (done) break;
-        chunks.push(Buffer.from(value));
-        total += value.length;
+        const take = Math.min(value.length, wanted - total);
+        Buffer.from(value.buffer, value.byteOffset, value.byteLength).copy(out, total, 0, take);
+        total += take;
       }
     } finally {
       if (timer) clearTimeout(timer);
       await reader.cancel().catch(() => {});
     }
-    return Buffer.concat(chunks).subarray(0, wanted);
+    return total === wanted ? out : out.subarray(0, total);
   }
 
   // --------------------------------------------------------------- upload

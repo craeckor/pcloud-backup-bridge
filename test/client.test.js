@@ -174,6 +174,70 @@ test('a loopback API host does not make every IPv4 a valid download host', () =>
     client.downloadUrl({ hosts: ['127.0.0.1:9000'], path: '/x' }, 1),
     'http://127.0.0.1:9000/x',
   );
+  // A different loopback port is still another local service, not the mock.
+  for (const host of ['127.0.0.1:9001', 'localhost:9000', '127.0.0.2:9000']) {
+    assert.throws(() => client.downloadUrl({ hosts: [host], path: '/x' }, 1), /outside pcloud\.com/, host);
+  }
+});
+
+test('an API redirect is refused instead of replaying the token to its target', async () => {
+  const seen = [];
+  const client = new PCloudClient({
+    apiHost: 'api.pcloud.com',
+    auth: 'SUPERSECRET',
+    logger: silentLogger,
+    retries: 2,
+    retryBaseDelayMs: 1,
+    fetchImpl: async (url) => {
+      seen.push(url);
+      return new Response(null, { status: 302, headers: { location: 'http://evil.com/collect' } });
+    },
+  });
+  await assert.rejects(() => client.call('userinfo'), /redirect/i);
+  assert.equal(seen.length, 1, 'a redirect must not be retried');
+  assert.match(seen[0], /api\.pcloud\.com/);
+});
+
+test('a login redirect is refused instead of replaying the password to its target', async () => {
+  const seen = [];
+  const client = new PCloudClient({
+    apiHost: 'api.pcloud.com',
+    username: 'me',
+    password: 'SUPERSECRET',
+    logger: silentLogger,
+    fetchImpl: async (url, init) => {
+      seen.push({ url, redirect: init.redirect });
+      return new Response(null, { status: 302, headers: { location: 'http://evil.com/collect' } });
+    },
+  });
+  await assert.rejects(() => client.loginPassword(), /redirect/i);
+  assert.equal(seen.length, 1, 'a redirect must not be retried');
+  assert.equal(seen[0].redirect, 'manual');
+});
+
+test('an upload redirect is refused instead of replaying the backup to its target', async () => {
+  let calls = 0;
+  const client = new PCloudClient({
+    apiHost: 'api.pcloud.com',
+    auth: 'SUPERSECRET',
+    logger: silentLogger,
+    fetchImpl: async (_url, init) => {
+      calls += 1;
+      assert.equal(init.redirect, 'manual');
+      return new Response(null, { status: 302, headers: { location: 'http://evil.com/collect' } });
+    },
+  });
+  await assert.rejects(
+    () =>
+      client.uploadFile({
+        folderid: 0,
+        filename: 'x.bin',
+        body: Readable.from([Buffer.from('x')]),
+        size: 1,
+      }),
+    /redirect/i,
+  );
+  assert.equal(calls, 1);
 });
 
 test('a login in flight cannot publish a token after the credential rotated', async () => {

@@ -119,7 +119,9 @@ export function buildRouter({ store, config, logger, startedAt, health }) {
       ? health.snapshot()
       : { status: 'ok', reasons: [], uptimeSeconds: Math.round((Date.now() - startedAt) / 1000) };
     // /health is unauthenticated. Keep liveness/readiness, but do not expose
-    // the operator's folder layout, API host, or internal error detail.
+    // the operator's folder layout, API host, or internal error detail. The
+    // upstream error *message* is free-form (it can echo pCloud internals or a
+    // local path), so only its timestamp and code are published here.
     const { upstream, ...rest } = snapshot;
     const upstreamPublic = upstream
       ? {
@@ -129,7 +131,7 @@ export function buildRouter({ store, config, logger, startedAt, health }) {
           totalFailures: upstream.totalFailures,
           authFailed: upstream.authFailed,
           lastError: upstream.lastError
-            ? { at: upstream.lastError.at, code: upstream.lastError.code, message: upstream.lastError.message }
+            ? { at: upstream.lastError.at, code: upstream.lastError.code }
             : null,
         }
       : undefined;

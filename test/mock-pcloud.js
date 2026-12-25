@@ -421,6 +421,8 @@ export class MockPCloud {
     }
     if (!fileData) return this._json(res, 200, { result: 1001, error: 'No file' });
 
+    // Record the multipart fields for assertions (nopartial, mtime, ...).
+    this.lastUploadFields = fields;
     const folderid = Number(fields.folderid ?? 0);
     if (!this.folders.has(folderid)) return this._json(res, 200, { result: 2005, error: 'Directory does not exist.' });
 
