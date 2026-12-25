@@ -14,6 +14,7 @@ async function setup({
   maxConcurrentRequests = 32,
   uploadStallTimeoutMs = 0,
   retention = {},
+  logger,
 } = {}) {
   const mock = await new MockPCloud().listen();
   const config = {
@@ -44,7 +45,7 @@ async function setup({
   };
 
   const realFetch = globalThis.fetch;
-  const app = createApp({ config, logger: silentLogger });
+  const app = createApp({ config, logger: logger ?? silentLogger });
 
   await listenOnFetchablePort(app.server);
   const { port } = app.server.address();
@@ -96,6 +97,58 @@ test('health endpoint is public', async () => {
     assert.equal(res.json.encryption, true);
   } finally {
     await ctx.close();
+  }
+});
+
+test('a local /health probe is logged at debug level, other requests stay at info', async () => {
+  const { createLogger } = await import('../src/util/log.js');
+  const lines = [];
+  const logger = createLogger({
+    level: 'debug',
+    format: 'json',
+    stream: { write: (s) => lines.push(s) },
+  });
+  const ctx = await setup({ logger });
+  try {
+    await ctx.api('/health', { auth: false });
+    await new Promise((r) => setTimeout(r, 20));
+    const records = lines.map((l) => JSON.parse(l));
+    const healthRecords = records.filter((r) => r.path === '/health');
+    assert.equal(healthRecords.length, 1);
+    assert.equal(healthRecords[0].level, 'debug', 'loopback /health must not log at info');
+
+    lines.length = 0;
+    await ctx.api('/api/v1/backups');
+    await new Promise((r) => setTimeout(r, 20));
+    const apiRecords = lines.map((l) => JSON.parse(l)).filter((r) => r.path === '/api/v1/backups');
+    assert.equal(apiRecords.length, 1);
+    assert.equal(apiRecords[0].level, 'info', 'other requests keep their info log');
+  } finally {
+    await ctx.close();
+  }
+});
+
+test('the health log filter classifies loopback, Docker and public addresses', async () => {
+  const { isLocalOrPrivateAddress } = await import('../src/util/net.js');
+  for (const addr of [
+    '127.0.0.1',
+    '127.0.0.2',
+    '::1',
+    '::ffff:127.0.0.1',
+    '10.0.0.5',
+    '172.17.0.2',
+    '172.18.0.2',
+    '172.31.255.1',
+    '192.168.1.10',
+    '169.254.1.1',
+    '::ffff:172.18.0.2',
+    'fe80::1%eth0',
+    'fd00::1',
+  ]) {
+    assert.equal(isLocalOrPrivateAddress(addr), true, `${addr} must be treated as local/private`);
+  }
+  for (const addr of ['8.8.8.8', '1.1.1.1', '172.32.0.1', '2001:4860:4860::8888', '', null, undefined, 'not-an-ip']) {
+    assert.equal(isLocalOrPrivateAddress(addr), false, `${addr} must be treated as remote`);
   }
 });
 

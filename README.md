@@ -474,6 +474,11 @@ Public liveness **and readiness** probe. It reflects real upstream state rather
 than returning a hardcoded `ok`. Only `GET`/`HEAD` are answered, and it does
 not consume a concurrency slot, so it stays reachable when the bridge is busy.
 
+`/health` probes from loopback or a private network (Docker's `HEALTHCHECK`,
+a local reverse proxy, another container on the compose network) are logged at
+`debug` level instead of `info`, so they do not flood the request log. Every
+other request — and `/health` from a public address — still logs at `info`.
+
 ```json
 {
   "status": "ok",

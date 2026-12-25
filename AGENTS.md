@@ -86,6 +86,7 @@ src/env/vault.js             env key files, encrypt/decrypt text and values
 src/env/manager.js           EnvManager: layered load, live watch, reload
 src/util/errors.js           AppError + pCloud result-code mapping
 src/util/health.js           HealthMonitor feeding /health
+src/util/net.js              isLocalOrPrivateAddress (quiets local /health logs)
 src/util/progress.js         TTY progress line for upload/download
 src/util/bytes.js            formatBytes, normaliseName
 src/util/text.js             O(n) trailing-trim helpers (no backtracking regexes)

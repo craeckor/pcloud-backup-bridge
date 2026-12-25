@@ -466,7 +466,12 @@ Behaviour worth knowing:
 - **`/health` is public** and bypasses auth, so health checks work without a
   token. It answers `GET`/`HEAD` only, does not consume a concurrency slot, and
   omits the backup folder, API host, and internal error detail (use the
-  authenticated `/api/v1/info`).
+  authenticated `/api/v1/info`). A `/health` request from loopback or a private
+  address (Docker `HEALTHCHECK`, local proxy, compose network) is logged at
+  `debug` instead of `info`; a remote `/health` and every other route keep the
+  `info` request log. See `isLocalOrPrivateAddress` in `src/util/net.js`.
+- **Request logging** happens on response `finish`: `logger.info('request',
+  { method, path, status, ms })`, except the local `/health` case above.
 - **Concurrency cap**: over `BRIDGE_MAX_CONCURRENT_REQUESTS` returns `503` with
   `Retry-After: 1` rather than queueing.
 - **Health status → HTTP code**: `ok`/`degraded` → 200, `error` → 503.

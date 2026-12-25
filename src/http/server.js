@@ -1,5 +1,6 @@
 import { createServer } from 'node:http';
 import { AppError, notFound } from '../util/errors.js';
+import { isLocalOrPrivateAddress } from '../util/net.js';
 import { createAuth } from './auth.js';
 import { buildRouter } from './router.js';
 import { closeIfBodyUnread, sendError, sendJson } from './respond.js';
@@ -53,7 +54,13 @@ export function createBridgeServer({ store, config, logger, health, getApiToken 
 
     res.on('finish', () => {
       const ms = Number(process.hrtime.bigint() - started) / 1e6;
-      logger.info('request', {
+      // Docker HEALTHCHECK and local reverse proxies probe /health every few
+      // seconds from loopback or a private container network. Those lines are
+      // noise at info level, so only /health from such an address is demoted
+      // to debug; every other request keeps its info log.
+      const quietHealth =
+        url.pathname === '/health' && isLocalOrPrivateAddress(req.socket?.remoteAddress);
+      (quietHealth ? logger.debug : logger.info)('request', {
         method: req.method,
         path: url.pathname,
         status: res.statusCode,
