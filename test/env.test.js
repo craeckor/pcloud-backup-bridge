@@ -54,9 +54,13 @@ test('env ciphertext is authenticated and rejects the wrong key or tampering', (
   const token = encryptEnvValue('top secret', first.publicKey);
 
   assert.throws(() => decryptEnvValue(token, second.privateKey), /could not be decrypted/);
-  // Flip one character in the body; the GCM tag must reject it.
-  const body = token.slice(ENV_VALUE_PREFIX.length);
-  const flipped = `${ENV_VALUE_PREFIX}${body.slice(0, -2)}${body.endsWith('AA') ? 'AB' : 'AA'}`;
+  // Flip one byte of the decoded ciphertext; the GCM tag must reject it.
+  // (Flipping a trailing base64url character is not reliable: the last
+  // character's low bits can be padding that the decoder discards, which
+  // produced the same bytes and made this test flaky.)
+  const payload = Buffer.from(token.slice(ENV_VALUE_PREFIX.length), 'base64url');
+  payload[payload.length - 1] ^= 0x01;
+  const flipped = `${ENV_VALUE_PREFIX}${payload.toString('base64url')}`;
   assert.throws(() => decryptEnvValue(flipped, first.privateKey), /could not be decrypted/);
   assert.throws(() => decryptEnvValue('not-encrypted', first.privateKey), /not an encrypted/);
 });
