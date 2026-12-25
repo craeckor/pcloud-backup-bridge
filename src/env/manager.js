@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { existsSync, readFileSync, renameSync, rmSync, statSync, watch, writeFileSync } from 'node:fs';
+import { existsSync, readFileSync, statSync, watch } from 'node:fs';
 import { resolve } from 'node:path';
 import { AppError } from '../util/errors.js';
 import {
@@ -14,8 +14,9 @@ import {
   isEncryptedEnvValue,
   listPlaintextKeys,
   resolveEnvKey,
-  writeFileAtomic,
+  withEnvFileLockSync,
   writeEnvKeyFile,
+  writeFileAtomicSync,
 } from './vault.js';
 import { deriveEnvPublicKey, encryptEnvValue } from './crypto.js';
 import { isSafeEnvKey, parseEnvDocument, parseDotEnv, serializeEnvDocument } from './parse.js';
@@ -49,24 +50,6 @@ function tryMode(file) {
     return statSync(file).mode & 0o777;
   } catch {
     return undefined;
-  }
-}
-
-function writeFileAtomicSync(path, text, mode) {
-  const temp = `${path}.${process.pid}.${Date.now()}.tmp`;
-  writeFileSync(temp, text, { encoding: 'utf8', mode });
-  try {
-    renameSync(temp, path);
-  } catch {
-    // Remove the temp sibling before falling back; leaving it behind would
-    // leak a file on every failed atomic replace (Windows antivirus locks,
-    // cross-device rename, read-only target).
-    try {
-      rmSync(temp, { force: true });
-    } catch {
-      // best effort
-    }
-    writeFileSync(path, text, { encoding: 'utf8' });
   }
 }
 
@@ -371,21 +354,37 @@ export class EnvManager {
       // ciphertext we can ourselves read back: encrypting with a public key
       // alone would make the file undecryptable on the next start.
       if (plaintext.length > 0 && key.publicKey && key.privateKey) {
-        const { text: nextText, changed } = encryptEnvText(text, key.publicKey);
-        if (changed) {
-          try {
-            writeFileAtomicSync(file, nextText, tryMode(file));
-            text = nextText;
-            const decrypted = decryptEnvValues(parseDotEnv(text), { privateKey: key.privateKey, file });
-            values = decrypted.values;
-            encryptedKeys = decrypted.encryptedKeys;
-            this.logger?.info('Encrypted plaintext .env values in place', { file, keys: plaintext });
-          } catch (err) {
-            this.logger?.warn('Could not encrypt plaintext .env values', {
-              file,
-              error: err?.message ?? String(err),
-            });
-          }
+        let nextText = text;
+        let changed = false;
+        let encrypted = false;
+        let lockedKey = key;
+        try {
+          // Re-read under the lock: another process (the dashboard CLI) may
+          // have edited the file between the read above and this write. The
+          // text returned here becomes the snapshot, so this process does not
+          // later mistake the other process's change for a fresh edit. Re-resolve
+          // the key too: the other process may have rotated an inline key pair.
+          ({ text: nextText, changed, key: lockedKey } = withEnvFileLockSync(file, () => {
+            const current = existsSync(file) ? readFileSync(file, 'utf8') : text;
+            const currentKey = this._getKey(file, current, { forceReload: true });
+            if (!currentKey.publicKey) return { text: current, changed: false, key: currentKey };
+            const result = encryptEnvText(current, currentKey.publicKey);
+            if (result.changed) writeFileAtomicSync(file, result.text, { mode: tryMode(file) });
+            return { ...result, key: currentKey };
+          }));
+          if (changed) encrypted = true;
+        } catch (err) {
+          this.logger?.warn('Could not encrypt plaintext .env values', {
+            file,
+            error: err?.message ?? String(err),
+          });
+        }
+        if (nextText !== text) {
+          text = nextText;
+          const decrypted = decryptEnvValues(parseDotEnv(text), { privateKey: lockedKey.privateKey, file });
+          values = decrypted.values;
+          encryptedKeys = decrypted.encryptedKeys;
+          if (encrypted) this.logger?.info('Encrypted plaintext .env values in place', { file, keys: plaintext });
         }
       } else if (plaintext.length > 0 && !this.warnedPlaintextNoKey) {
         this.warnedPlaintextNoKey = true;
@@ -423,23 +422,27 @@ export class EnvManager {
       throw new AppError('Env key must be an identifier', { status: 400, code: 'bad_request' });
     }
     const file = this.files.at(-1);
-    const current = readFileSync(file, 'utf8');
-    const keyMaterial = this._getKey(file, current, { allowCreate: false, forceReload: true });
-    const plain = String(value);
-    const encoded = plain === '' ? '' : keyMaterial.publicKey ? encryptEnvValue(plain, keyMaterial.publicKey) : plain;
-    const doc = parseEnvDocument(current);
-    let found = false;
-    for (const line of doc.lines) {
-      if (line.kind !== 'assignment' || line.key !== key) continue;
-      line.value = encoded;
-      line.raw = `${line.lead}${line.exportPrefix}${line.key}${line.beforeEq ?? ''}=${line.afterEq ?? ''}${encoded}${line.suffix}`;
-      found = true;
-    }
-    if (!found) {
-      doc.lines.push({ kind: 'assignment', raw: `${key}=${encoded}`, key, value: encoded, suffix: '' });
-    }
-    writeFileAtomicSync(file, serializeEnvDocument(doc), tryMode(file));
-    return file;
+    // Read-modify-write under the same lock the dashboard uses, so a
+    // concurrent edit from the other process is not overwritten.
+    return withEnvFileLockSync(file, () => {
+      const current = readFileSync(file, 'utf8');
+      const keyMaterial = this._getKey(file, current, { allowCreate: false, forceReload: true });
+      const plain = String(value);
+      const encoded = plain === '' ? '' : keyMaterial.publicKey ? encryptEnvValue(plain, keyMaterial.publicKey) : plain;
+      const doc = parseEnvDocument(current);
+      let found = false;
+      for (const line of doc.lines) {
+        if (line.kind !== 'assignment' || line.key !== key) continue;
+        line.value = encoded;
+        line.raw = `${line.lead}${line.exportPrefix}${line.key}${line.beforeEq ?? ''}=${line.afterEq ?? ''}${encoded}${line.suffix}`;
+        found = true;
+      }
+      if (!found) {
+        doc.lines.push({ kind: 'assignment', raw: `${key}=${encoded}`, key, value: encoded, suffix: '' });
+      }
+      writeFileAtomicSync(file, serializeEnvDocument(doc), { mode: tryMode(file) });
+      return file;
+    });
   }
 
   /** Registers a callback invoked after every reload with `{ changed, applied, removed }`. */

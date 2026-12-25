@@ -85,6 +85,14 @@ node bin/pcloud-ui.js env decrypt               # print a decrypted copy
 Real environment variables still win over file values. `PCB_ENV_*` key
 variables and empty values are never encrypted.
 
+Because the bridge and the dashboard share `/config/.env` and may both rewrite
+it (the bridge re-encrypts plaintext values in place on reload; either CLI can
+`env encrypt --in-place`), every read-modify-write takes the shared advisory
+lock `<envfile>.lock`. The two processes serialise instead of overwriting each
+other, and a lock left by a crashed process is reclaimed automatically. The
+dashboard `serve` process itself only reads the env file at startup; live
+reload is the bridge's job.
+
 ## HTTP API
 
 All endpoints are same-origin. JSON errors are `{ "error": { "code", "message" } }`.

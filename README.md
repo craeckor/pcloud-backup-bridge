@@ -91,6 +91,14 @@ pcloud-backup env export --decrypted              # print the decrypted env file
 `enc:v1:` values and the matching key is missing — that would leave the old
 values undecryptable. Restore the key, or pass `--force` to accept it.
 
+> **Concurrent editors.** The bridge (`serve` watcher, `env encrypt`/`decrypt
+> --in-place`) and the dashboard CLI (`ui/bin/pcloud-ui.js env ...`) can write
+> the same `.env` file. Every read-modify-write takes a shared advisory lock
+> (`<envfile>.lock`, atomic create) so the two processes serialise instead of
+> overwriting each other's encryption or edits. A lock left by a crashed
+> process is reclaimed (immediate when the hostname and dead pid match, after
+> 30 s for another container).
+
 - The **private key** lives in `.env.key` next to the `.env` (or in
   `PCB_ENV_PRIVATE_KEY`, or at `PCB_ENV_KEY_FILE`, or in `--key-file`). Keep it
   out of git — it is already ignored — and back it up separately. Without it the

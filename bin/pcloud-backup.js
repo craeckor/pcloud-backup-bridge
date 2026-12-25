@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-import { chmodSync, createReadStream, createWriteStream, existsSync, readFileSync, statSync, writeFileSync } from 'node:fs';
+import { createReadStream, createWriteStream, existsSync, readFileSync, statSync } from 'node:fs';
 import { mkdir, rename, rm } from 'node:fs/promises';
 import { dirname, resolve } from 'node:path';
 import { pipeline } from 'node:stream/promises';
@@ -24,7 +24,9 @@ import {
   isEncryptedEnvValue,
   listPlaintextKeys,
   resolveEnvKey,
+  withEnvFileLockSync,
   writeEnvKeyFile,
+  writeFileAtomicSync,
 } from '../src/env/vault.js';
 import { parseDotEnv } from '../src/env/parse.js';
 
@@ -195,14 +197,7 @@ function writeTextFile(file, text) {
   } catch {
     mode = undefined;
   }
-  writeFileSync(file, text, { encoding: 'utf8', ...(mode !== undefined ? { mode } : {}) });
-  if (mode !== undefined) {
-    try {
-      chmodSync(file, mode);
-    } catch {
-      // Windows: best effort.
-    }
-  }
+  writeFileAtomicSync(file, text, { mode });
 }
 
 function isEnvKeyVar(name) {
@@ -296,13 +291,22 @@ async function runEnvCommand({ flags, positional }) {
     }
 
     case 'encrypt': {
-      const text = readTextFile(file);
       const key = ensureKeyForFile(flags, file, { create: true });
-      const { text: encrypted, changed } = encryptEnvText(text, key.publicKey);
+      let text = readTextFile(file);
+      let encrypted = '';
+      let changed = false;
       if (flags['in-place']) {
-        if (changed) writeTextFile(file, encrypted);
+        // Read-modify-write under the shared lock so a concurrent edit from the
+        // dashboard/process cannot be overwritten.
+        ({ text: encrypted, changed } = withEnvFileLockSync(file, () => {
+          text = readTextFile(file);
+          const result = encryptEnvText(text, key.publicKey);
+          if (result.changed) writeTextFile(file, result.text);
+          return result;
+        }));
       } else {
-        process.stdout.write(encrypted);
+        encrypted = encryptEnvText(text, key.publicKey).text;
+        changed = encrypted !== text;
       }
       if (flags.verbose || flags.json) {
         const plaintext = listPlaintextKeys(text);
@@ -324,16 +328,19 @@ async function runEnvCommand({ flags, positional }) {
     }
 
     case 'decrypt': {
-      const text = readTextFile(file);
       const key = keyContext(flags, file);
-      const decrypted = decryptEnvText(text, key.privateKey);
       if (flags['in-place']) {
-        writeTextFile(file, decrypted);
+        withEnvFileLockSync(file, () => {
+          const text = readTextFile(file);
+          const decrypted = decryptEnvText(text, key.privateKey);
+          writeTextFile(file, decrypted);
+        });
         if (flags.verbose || flags.json) {
           out(flags, { file, keyFile: key.keyFile || keyFile }, `Decrypted ${file}`);
         }
       } else {
-        process.stdout.write(decrypted);
+        const text = readTextFile(file);
+        process.stdout.write(decryptEnvText(text, key.privateKey));
       }
       return 0;
     }
@@ -405,12 +412,7 @@ async function runEnvCommand({ flags, positional }) {
       const name = flags.public ? 'PCB_ENV_PUBLIC_KEY' : 'PCB_ENV_PRIVATE_KEY';
       if (flags.out) {
         const target = resolve(flags.out);
-        writeFileSync(target, `${name}=${value}\n`, { encoding: 'utf8', mode: 0o600 });
-        try {
-          chmodSync(target, 0o600);
-        } catch {
-          // Windows: best effort.
-        }
+        writeFileAtomicSync(target, `${name}=${value}\n`, { mode: 0o600 });
         out(flags, { out: target, key: name, value }, `Exported ${name} to ${target}`);
       } else {
         out(flags, { key: name, value }, `${name}=${value}`);

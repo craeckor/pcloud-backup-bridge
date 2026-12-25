@@ -1,10 +1,17 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
+import { mkdtemp, readFile, rm, stat, utimes, writeFile } from 'node:fs/promises';
+import { hostname, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { loadUiEnv } from '../server/env/loader.js';
-import { createEnvKeyFile, encryptEnvText, hasEncryptedValues, isEncryptedEnvValue } from '../server/env/vault.js';
+import {
+  createEnvKeyFile,
+  encryptEnvText,
+  hasEncryptedValues,
+  isEncryptedEnvValue,
+  withEnvFileLock,
+  withEnvFileLockSync,
+} from '../server/env/vault.js';
 import { parseDotEnv } from '../server/env/parse.js';
 import { encryptEnvValue, decryptEnvValue } from '../server/env/crypto.js';
 
@@ -45,6 +52,37 @@ test('a real environment variable wins over the env file, and plaintext is untou
     loadUiEnv({ file: envFile, env });
     assert.equal(env.UI_PORT, '7000');
     assert.equal(env.BRIDGE_API_TOKEN, 'from-file');
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('the shared env file lock serialises writers and reclaims a stale lock', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'pcb-ui-env-lock-'));
+  try {
+    const file = join(dir, '.env');
+    await writeFile(file, 'UI_PORT=8788\n', 'utf8');
+    const lockPath = `${file}.lock`;
+
+    let ran = false;
+    await withEnvFileLock(file, () => {
+      ran = true;
+    });
+    assert.equal(ran, true);
+    await assert.rejects(() => readFile(lockPath), { code: 'ENOENT' });
+
+    // A lock left by a dead process on this host is reclaimed immediately.
+    await writeFile(lockPath, `${hostname()}\n999999\n${new Date().toISOString()}\n`, 'utf8');
+    withEnvFileLockSync(file, () => {});
+    await assert.rejects(() => readFile(lockPath), { code: 'ENOENT' });
+
+    // An aged lock from another container is reclaimed after staleMs.
+    await writeFile(lockPath, 'other-container\n1\n', 'utf8');
+    const old = new Date(Date.now() - 60_000);
+    await utimes(lockPath, old, old);
+    assert.ok((await stat(lockPath)).mtimeMs < Date.now() - 30_000);
+    await withEnvFileLock(file, () => {});
+    await assert.rejects(() => readFile(lockPath), { code: 'ENOENT' });
   } finally {
     await rm(dir, { recursive: true, force: true });
   }

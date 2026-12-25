@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync, existsSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { mkdtempSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync, existsSync } from 'node:fs';
+import { hostname, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
   decryptEnvValue,
@@ -17,6 +17,7 @@ import {
   encryptEnvText,
   listPlaintextKeys,
   resolveEnvKey,
+  withEnvFileLockSync,
   writeEnvKeyFile,
 } from '../src/env/vault.js';
 import { EnvManager, applyEnvValues } from '../src/env/manager.js';
@@ -480,6 +481,49 @@ test('a whitespace-only real env value is unset, not an override', () => {
   const managed = new Set();
   applyEnvValues(merged, { env, managed });
   assert.equal(env.PCLOUD_AUTH, 'file-token');
+});
+
+test('the env file lock serialises writers, removes itself, and reclaims a stale lock', () => {
+  const dir = tempDir();
+  try {
+    const file = join(dir, '.env');
+    writeFileSync(file, 'A=1\n');
+
+    // While the lock exists, a waiter times out instead of racing the writer.
+    const lockPath = `${file}.lock`;
+    assert.throws(
+      () =>
+        withEnvFileLockSync(
+          file,
+          () => {
+            assert.ok(existsSync(lockPath), 'the lock file must exist inside the callback');
+            withEnvFileLockSync(file, () => {}, { timeoutMs: 1 });
+          },
+          { timeoutMs: 1 },
+        ),
+      /env file lock/,
+    );
+    assert.equal(existsSync(lockPath), false, 'the lock must be removed after the callback');
+
+    // A lock left by a dead process (same hostname, impossible PID) is reclaimed.
+    writeFileSync(lockPath, `${hostname()}\n999999\n${new Date().toISOString()}\n`);
+    let ran = false;
+    withEnvFileLockSync(file, () => {
+      ran = true;
+    });
+    assert.equal(ran, true);
+    assert.equal(existsSync(lockPath), false);
+
+    // An aged lock from another host is also reclaimed after staleMs.
+    writeFileSync(lockPath, 'other-container\n1\n');
+    const old = new Date(Date.now() - 60_000);
+    utimesSync(lockPath, old, old);
+    assert.ok(statSync(lockPath).mtimeMs < Date.now() - 30_000);
+    withEnvFileLockSync(file, () => {});
+    assert.equal(existsSync(lockPath), false);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 test('encrypted values survive an .env file written by the CLI encryptor', () => {

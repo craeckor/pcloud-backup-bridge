@@ -1,6 +1,5 @@
 #!/usr/bin/env node
-import { existsSync, readFileSync, statSync, writeFileSync } from 'node:fs';
-import { chmodSync } from 'node:fs';
+import { existsSync, readFileSync, statSync } from 'node:fs';
 import { resolve } from 'node:path';
 import process from 'node:process';
 
@@ -18,6 +17,8 @@ import {
   isEncryptedEnvValue,
   listPlaintextKeys,
   resolveEnvKey,
+  withEnvFileLockSync,
+  writeFileAtomicSync,
 } from '../server/env/vault.js';
 import { parseDotEnv } from '../server/env/parse.js';
 
@@ -122,14 +123,7 @@ function readTextFile(file) {
 
 function writeTextFile(file, text) {
   const mode = existsSync(file) ? statSync(file).mode & 0o777 : undefined;
-  writeFileSync(file, text, { encoding: 'utf8', ...(mode !== undefined ? { mode } : {}) });
-  if (mode !== undefined) {
-    try {
-      chmodSync(file, mode);
-    } catch {
-      // Windows: best effort.
-    }
-  }
+  writeFileAtomicSync(file, text, { mode });
 }
 
 function linePrompt(question) {
@@ -290,20 +284,21 @@ async function runEnvCommand({ flags, positional }) {
   }
 
   if (sub === 'decrypt') {
-    const text = readTextFile(file);
     const key = ensureKeyForFile(flags, file);
-    const decrypted = decryptEnvText(text, key.privateKey);
     if (flags['in-place']) {
-      writeTextFile(file, decrypted);
+      withEnvFileLockSync(file, () => {
+        const decrypted = decryptEnvText(readTextFile(file), key.privateKey);
+        writeTextFile(file, decrypted);
+      });
       out(flags, { file, decrypted: true }, `Wrote decrypted values to ${file}`);
       return 0;
     }
+    const decrypted = decryptEnvText(readTextFile(file), key.privateKey);
     process.stdout.write(decrypted.endsWith('\n') ? decrypted : `${decrypted}\n`);
     return 0;
   }
 
   if (sub === 'encrypt') {
-    const text = readTextFile(file);
     const key = ensureKeyForFile(flags, file, { create: true });
     if (!key.publicKey) {
       throw new AppError('No env public key available to encrypt values', {
@@ -311,9 +306,15 @@ async function runEnvCommand({ flags, positional }) {
         code: 'env_key_missing',
       });
     }
-    const { text: next, changed } = encryptEnvText(text, key.publicKey);
     if (flags['in-place']) {
-      if (changed) writeTextFile(file, next);
+      // Read-modify-write under the shared lock: the bridge container may be
+      // encrypting the same file at the same moment.
+      const { changed } = withEnvFileLockSync(file, () => {
+        const text = readTextFile(file);
+        const result = encryptEnvText(text, key.publicKey);
+        if (result.changed) writeTextFile(file, result.text);
+        return result;
+      });
       out(
         flags,
         { file, changed, keyFile: key.keyFile },
@@ -321,6 +322,7 @@ async function runEnvCommand({ flags, positional }) {
       );
       return 0;
     }
+    const { text: next } = encryptEnvText(readTextFile(file), key.publicKey);
     process.stdout.write(next.endsWith('\n') ? next : `${next}\n`);
     return 0;
   }

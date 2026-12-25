@@ -1,5 +1,19 @@
-import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
-import { chmod, rename, rm, writeFile } from 'node:fs/promises';
+import {
+  chmodSync,
+  closeSync,
+  existsSync,
+  mkdirSync,
+  openSync,
+  readFileSync,
+  renameSync,
+  rmSync,
+  statSync,
+  unlinkSync,
+  writeFileSync,
+  writeSync,
+} from 'node:fs';
+import { chmod, open, readFile, rename, rm, stat, writeFile } from 'node:fs/promises';
+import { hostname } from 'node:os';
 import { dirname, resolve } from 'node:path';
 import { AppError } from '../util/errors.js';
 import {
@@ -152,28 +166,7 @@ function writeKeyFileSync(path, { privateKey, publicKey }) {
     `${ENV_KEY_VARS.private}=${privateKey || ''}`,
     '',
   ];
-  const temp = `${path}.${process.pid}.${Date.now()}.tmp`;
-  writeFileSync(temp, lines.join('\n'), { encoding: 'utf8', mode: 0o600 });
-  try {
-    chmodSync(temp, 0o600);
-  } catch {
-    // Windows has no POSIX mode bits; the file ACL protects it.
-  }
-  try {
-    renameSync(temp, path);
-  } catch (err) {
-    try {
-      rmSync(temp, { force: true });
-    } catch {
-      // best effort
-    }
-    throw err;
-  }
-  try {
-    chmodSync(path, 0o600);
-  } catch {
-    // ignore
-  }
+  writeFileAtomicSync(path, lines.join('\n'), { mode: 0o600 });
 }
 
 /** Creates and writes a new key pair. Refuses to overwrite unless `force`. */
@@ -316,9 +309,166 @@ export function decryptEnvValues(values, { privateKey, file } = {}) {
   return { values: out, encryptedKeys };
 }
 
+function sleepSync(ms) {
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+}
+
+function parseLockOwner(text) {
+  const lines = String(text ?? '').split('\n');
+  if (lines.length >= 2 && !/^\d+$/.test(lines[0].trim()) && /^\d+$/.test(lines[1].trim())) {
+    return { host: lines[0].trim(), pid: Number(lines[1].trim()) };
+  }
+  const pid = Number(lines[0]);
+  return { host: null, pid: Number.isInteger(pid) && pid > 0 ? pid : null };
+}
+
+function pidIsGone(host, pid) {
+  if (!host || !pid || host !== hostname()) return false;
+  try {
+    process.kill(pid, 0);
+    return false;
+  } catch (err) {
+    return err.code === 'ESRCH';
+  }
+}
+
+async function lockIsStale(lockPath, staleMs) {
+  try {
+    const info = await stat(lockPath);
+    const { host, pid } = parseLockOwner(await readFile(lockPath, 'utf8').catch(() => ''));
+    if (pidIsGone(host, pid)) return true;
+    return Date.now() - info.mtimeMs > staleMs;
+  } catch {
+    return false;
+  }
+}
+
+function lockIsStaleSync(lockPath, staleMs) {
+  try {
+    const info = statSync(lockPath);
+    const { host, pid } = parseLockOwner(readFileSync(lockPath, 'utf8'));
+    if (pidIsGone(host, pid)) return true;
+    return Date.now() - info.mtimeMs > staleMs;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Shared advisory lock for env read-modify-write cycles.
+ *
+ * The bridge and the dashboard mount the same config directory and may both
+ * encrypt/edit the same env file. They share `<envfile>.lock`, so one process
+ * reads-modifies-writes at a time and neither can overwrite the other's work.
+ * The lock records hostname, pid and time; a lock from a crashed local process
+ * is reclaimed immediately, a lock from another container after `staleMs`.
+ */
+export function withEnvFileLockSync(path, fn, { timeoutMs = 5000, staleMs = 30_000 } = {}) {
+  const lockPath = `${path}.lock`;
+  const started = Date.now();
+  for (;;) {
+    try {
+      const fd = openSync(lockPath, 'wx', 0o600);
+      try {
+        writeSync(fd, `${hostname()}\n${process.pid}\n${new Date().toISOString()}\n`);
+      } finally {
+        closeSync(fd);
+      }
+      break;
+    } catch (err) {
+      if (err.code !== 'EEXIST') throw err;
+      if (lockIsStaleSync(lockPath, staleMs)) {
+        try {
+          unlinkSync(lockPath);
+        } catch {
+          // Another waiter may have removed it first.
+        }
+        continue;
+      }
+      if (Date.now() - started > timeoutMs) {
+        throw new AppError(`Timed out waiting for the env file lock (${lockPath})`, {
+          status: 409,
+          code: 'env_file_busy',
+        });
+      }
+      sleepSync(25);
+    }
+  }
+  try {
+    return fn();
+  } finally {
+    try {
+      unlinkSync(lockPath);
+    } catch {
+      // best effort
+    }
+  }
+}
+
+export async function withEnvFileLock(path, fn, { timeoutMs = 5000, staleMs = 30_000 } = {}) {
+  const lockPath = `${path}.lock`;
+  const started = Date.now();
+  let handle = null;
+  for (;;) {
+    try {
+      handle = await open(lockPath, 'wx', 0o600);
+      await handle.writeFile(`${hostname()}\n${process.pid}\n${new Date().toISOString()}\n`, 'utf8');
+      break;
+    } catch (err) {
+      if (err.code !== 'EEXIST') throw err;
+      if (await lockIsStale(lockPath, staleMs)) {
+        await rm(lockPath, { force: true }).catch(() => {});
+        continue;
+      }
+      if (Date.now() - started > timeoutMs) {
+        throw new AppError(`Timed out waiting for the env file lock (${lockPath})`, {
+          status: 409,
+          code: 'env_file_busy',
+        });
+      }
+      await new Promise((resolvePromise) => setTimeout(resolvePromise, 50));
+    }
+  }
+  try {
+    return await fn();
+  } finally {
+    await handle?.close().catch(() => {});
+    await rm(lockPath, { force: true }).catch(() => {});
+  }
+}
+
+export function writeFileAtomicSync(path, text, { mode } = {}) {
+  const temp = `${path}.${process.pid}.${Date.now()}.${Math.random().toString(16).slice(2)}.tmp`;
+  writeFileSync(temp, text, { encoding: 'utf8', ...(mode !== undefined ? { mode } : {}) });
+  for (let attempt = 0; ; attempt += 1) {
+    try {
+      renameSync(temp, path);
+      break;
+    } catch (err) {
+      if (attempt < 3) {
+        sleepSync(20);
+        continue;
+      }
+      try {
+        rmSync(temp, { force: true });
+      } catch {
+        // best effort
+      }
+      throw err;
+    }
+  }
+  if (mode !== undefined) {
+    try {
+      chmodSync(path, mode);
+    } catch {
+      // Windows: best effort.
+    }
+  }
+}
+
 /** Writes a file atomically (temp sibling + rename), applying a mode when given. */
 export async function writeFileAtomic(path, text, { mode } = {}) {
-  const temp = `${path}.${process.pid}.${Date.now()}.tmp`;
+  const temp = `${path}.${process.pid}.${Date.now()}.${Math.random().toString(16).slice(2)}.tmp`;
   await writeFile(temp, text, { encoding: 'utf8', ...(mode !== undefined ? { mode } : {}) });
   try {
     await rename(temp, path);
