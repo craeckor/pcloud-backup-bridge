@@ -20,7 +20,9 @@ Three things to internalise:
    change the container format you break every existing backup.
 3. **It has zero runtime dependencies.** No `node_modules`, no build step. Only
    Node 18+ standard library. Adding a dependency is a design decision, not a
-   convenience.
+   convenience. The one exception is `ui/`, a self-contained dashboard with
+   its own `package.json` (React/Tailwind frontend + `@node-rs/argon2`); the
+   bridge itself stays dependency-free.
 
 ---
 
@@ -96,6 +98,9 @@ test/integration/            real-pCloud round trip (opt-in, skipped by default)
 deploy/                      systemd, OpenRC, NSSM installer
 test/scripts/                mock pCloud server for the local shell-script acceptance suite
                              (acceptance.sh and scripts/ are gitignored operator-local)
+ui/                          self-contained dashboard: server/ (bridge client, Argon2id
+                             users/sessions, copied env enc:v1: crypto), src/ (React +
+                             Tailwind/shadcn UI), bin/pcloud-ui.js, Dockerfile, own tests
 ```
 
 One file, one job. `bin/pcloud-backup.js` is the only place that parses argv;

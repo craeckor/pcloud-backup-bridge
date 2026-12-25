@@ -51,3 +51,54 @@ services:
       timeout: 5s
       retries: 3
       start_period: 10s
+
+  ui:
+    build:
+      context: ./ui
+      dockerfile: Dockerfile
+    image: pcloud-backup-ui:latest
+    container_name: pcloud-backup-ui
+    restart: unless-stopped
+    depends_on:
+      pcloud-backup:
+        condition: service_healthy
+    # The dashboard reads `/config/.env` directly (no `env_file:`): that file
+    # may hold enc:v1: values and is the same one the bridge uses, so
+    # BRIDGE_API_TOKEN has to come from it or UI_BRIDGE_TOKEN from here.
+    environment:
+      UI_HOST: 0.0.0.0
+      UI_PORT: "8788"
+      UI_BRIDGE_URL: http://pcloud-backup:8787
+      UI_ENV_FILE: /config/.env
+      UI_DATA_DIR: /data
+      # Set UI_ADMIN_USERNAME/UI_ADMIN_PASSWORD for the first sign-in, or create
+      # users with `docker compose exec ui node bin/pcloud-ui.js user add <name>`.
+    ports:
+      # Bind to loopback only; put a TLS-terminating reverse proxy in front for
+      # remote access (set UI_COOKIE_SECURE=true / UI_TRUST_PROXY=true then).
+      - "127.0.0.1:8788:8788"
+    volumes:
+      # Same config directory as the bridge, read-write, exactly as for the
+      # bridge: the UI holds no env writer today, but mounting it read-only
+      # would surface as a confusing EROFS if the dashboard ever needs to
+      # write (and the bridge may rewrite the file at any time). Mount the
+      # DIRECTORY, not single files: atomic writes replace the inode.
+      - ./config:/config
+      # Dashboard users (Argon2id hashes) and sessions. Must be writable by
+      # uid 100 / gid 101.
+      - ./ui-data:/data
+    read_only: true
+    tmpfs:
+      - /tmp:size=32m
+    security_opt:
+      - no-new-privileges:true
+    healthcheck:
+      test:
+        - CMD
+        - node
+        - -e
+        - "fetch('http://127.0.0.1:8788/api/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s

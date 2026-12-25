@@ -44,6 +44,27 @@ jobs:
       - name: Test
         run: npm test
 
+  ui:
+    name: dashboard (typecheck, build, tests)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '26'
+      - name: Install dashboard dependencies
+        working-directory: ui
+        run: npm ci --no-audit --no-fund || npm install --no-audit --no-fund
+      - name: Typecheck
+        working-directory: ui
+        run: npm run typecheck
+      - name: Build frontend
+        working-directory: ui
+        run: npm run build
+      - name: Test dashboard server
+        working-directory: ui
+        run: npm test
+
   lint:
     name: syntax and line endings
     runs-on: ubuntu-latest
@@ -57,7 +78,7 @@ jobs:
         run: |
           npm run check
           shopt -s nullglob
-          for f in src/*.js src/*/*.js bin/*.js test/*.js tools/*.mjs test/scripts/*.mjs; do
+          for f in src/*.js src/*/*.js bin/*.js test/*.js tools/*.mjs test/scripts/*.mjs ui/*.js ui/*/*.js ui/*/*/*.js; do
             node --check "$f"
           done
 

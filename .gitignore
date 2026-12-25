@@ -18,6 +18,11 @@ dist/
 /spool/
 # Docker bind-mount for `.env` and `.env.key` (read-write, watched live).
 /config/
+# Dashboard users and sessions (Argon2id hashes). Never commit.
+/ui-data/
+ui/data/
+# Dashboard env encryption key (separate from the bridge's key).
+ui/.env.key
 # Local test fixtures: a real ZIP and the pCloud app credentials used to upload
 # it during the manual round-trip test.
 test-upload/

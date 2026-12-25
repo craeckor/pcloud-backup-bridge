@@ -802,6 +802,48 @@ node bin/pcloud-backup.js retention --keep-last 7 --dry-run
 
 ---
 
+## Web dashboard (`ui/`)
+
+The `ui/` folder contains a self-contained web dashboard and a small read/write
+API on top of this bridge: a Tailwind CSS + shadcn-style React frontend and a
+Node server. It talks only to the bridge's HTTP API, so pCloud is never reached
+without the bridge and backups are still encrypted client-side.
+
+- **Overview** — bridge health, uptime, upstream counts, pCloud quota, folder
+  tree, encryption state and every backup (name, size, date, source).
+- **Verify / download / delete** — each requires the signed-in user to re-enter
+  their username and password; the credentials must belong to that session user.
+- **Read API without authentication** — `GET /api/overview`, `GET /api/health`,
+  `GET /api/backups`, `GET /api/backups/:id/meta`,
+  `GET /api/backups/:id/revisions`, `GET /api/folders` (`/api/read/...` is an
+  explicit alias).
+- **Write API with authentication** — `POST /api/backups/:id/verify`,
+  `POST /api/backups/:id/download`, `DELETE /api/backups/:id`
+  (`/api/write/...` is an explicit alias). A session cookie plus the re-entered
+  username/password are required.
+- **Accounts** — passwords and session tokens are stored as **Argon2id** hashes.
+  Manage users with `pcloud-ui user add|list|passwd|remove`; set
+  `UI_ADMIN_USERNAME`/`UI_ADMIN_PASSWORD` to create the first user on start.
+- **Encrypted UI env** — the same `enc:v1:` scheme as the bridge (X25519 + HKDF +
+  AES-256-GCM): `pcloud-ui env keygen`, `pcloud-ui env encrypt --in-place`.
+
+```bash
+cd ui
+npm install
+cp .env.example .env        # set BRIDGE_API_TOKEN; optionally UI_ADMIN_*
+node bin/pcloud-ui.js user add admin
+npm run build
+npm start                   # http://127.0.0.1:8788
+```
+
+`docker-compose.yml` includes a `ui` service that builds `ui/`, binds
+`127.0.0.1:8788`, mounts the same `./config` directory (for the bridge's `.env`
+and key) and `./ui-data` for users and sessions. Inside Compose it reaches the
+bridge at `http://pcloud-backup:8787`. See [ui/README.md](ui/README.md) for the
+full API and configuration reference.
+
+---
+
 ## CLI
 
 ```bash
@@ -1109,6 +1151,7 @@ src/util/                   errors, health, progress, bytes, logger
 test/                       unit and integration tests
 docs/                       architecture, API, testing, contributing
 deploy/                     systemd, OpenRC, NSSM installer
+ui/                         self-contained web dashboard (React/Tailwind + Node server)
 ```
 
 ---

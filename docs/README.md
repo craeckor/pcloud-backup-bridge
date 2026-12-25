@@ -10,6 +10,7 @@ Four documents, four audiences. Start where you fit.
 | [API.md](API.md) | **callers of internals** | you need a function's exact contract |
 | [TESTING.md](TESTING.md) | **contributors** | you are adding or debugging a test |
 | [CONTRIBUTING.md](CONTRIBUTING.md) | **contributors** | you are about to open a change |
+| [../ui/README.md](../ui/README.md) | **dashboard users/operators** | you want the web dashboard or its read/write API |
 
 ---
 
