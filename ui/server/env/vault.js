@@ -86,7 +86,7 @@ export function resolveEnvKey({ envFile, env = process.env, keyFile } = {}) {
   const map = asMap(env);
   const explicitPrivate = String(map.get(ENV_KEY_VARS.private) || '').trim();
   const explicitPublic = String(map.get(ENV_KEY_VARS.public) || '').trim();
-  const mapKeyFile = String(map.get('PCB_ENV_KEY_FILE') || '').trim();
+  const mapKeyFile = String(map.get('UI_ENV_KEY_FILE') || map.get('PCB_ENV_KEY_FILE') || '').trim();
 
   // An explicitly supplied key file (`--key-file`) is authoritative: if it
   // does not exist, do NOT fall back to PCB_ENV_KEY_FILE or `.env.key`, or a
@@ -365,12 +365,15 @@ function lockIsStaleSync(lockPath, staleMs) {
  */
 export function withEnvFileLockSync(path, fn, { timeoutMs = 5000, staleMs = 30_000 } = {}) {
   const lockPath = `${path}.lock`;
+  // Token proves ownership on release: if a stalled holder's lock was
+  // reclaimed, it must not unlink the new holder's lock.
+  const token = `${process.pid}-${Date.now()}-${Math.random().toString(16).slice(2)}`;
   const started = Date.now();
   for (;;) {
     try {
       const fd = openSync(lockPath, 'wx', 0o600);
       try {
-        writeSync(fd, `${hostname()}\n${process.pid}\n${new Date().toISOString()}\n`);
+        writeSync(fd, `${hostname()}\n${process.pid}\n${token}\n${new Date().toISOString()}\n`);
       } finally {
         closeSync(fd);
       }
@@ -398,7 +401,7 @@ export function withEnvFileLockSync(path, fn, { timeoutMs = 5000, staleMs = 30_0
     return fn();
   } finally {
     try {
-      unlinkSync(lockPath);
+      if (readFileSync(lockPath, 'utf8').includes(token)) unlinkSync(lockPath);
     } catch {
       // best effort
     }
@@ -407,12 +410,13 @@ export function withEnvFileLockSync(path, fn, { timeoutMs = 5000, staleMs = 30_0
 
 export async function withEnvFileLock(path, fn, { timeoutMs = 5000, staleMs = 30_000 } = {}) {
   const lockPath = `${path}.lock`;
+  const token = `${process.pid}-${Date.now()}-${Math.random().toString(16).slice(2)}`;
   const started = Date.now();
   let handle = null;
   for (;;) {
     try {
       handle = await open(lockPath, 'wx', 0o600);
-      await handle.writeFile(`${hostname()}\n${process.pid}\n${new Date().toISOString()}\n`, 'utf8');
+      await handle.writeFile(`${hostname()}\n${process.pid}\n${token}\n${new Date().toISOString()}\n`, 'utf8');
       break;
     } catch (err) {
       if (err.code !== 'EEXIST') throw err;
@@ -433,7 +437,12 @@ export async function withEnvFileLock(path, fn, { timeoutMs = 5000, staleMs = 30
     return await fn();
   } finally {
     await handle?.close().catch(() => {});
-    await rm(lockPath, { force: true }).catch(() => {});
+    try {
+      const body = await readFile(lockPath, 'utf8');
+      if (body.includes(token)) await rm(lockPath, { force: true }).catch(() => {});
+    } catch {
+      // best effort
+    }
   }
 }
 

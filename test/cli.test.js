@@ -95,6 +95,68 @@ test('CLI: PCB_ENV_FILE selects the env file for env subcommands', async () => {
   }
 });
 
+test('CLI: env encrypt without --in-place writes the encrypted file to stdout', async () => {
+  const { mkdtempSync, writeFileSync, rmSync, readFileSync } = await import('node:fs');
+  const { tmpdir } = await import('node:os');
+  const { spawn } = await import('node:child_process');
+  const dir = mkdtempSync(join(tmpdir(), 'pcb-cli-encstdout-'));
+  const script = new URL('../bin/pcloud-backup.js', import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, '$1');
+  const run = (args) =>
+    new Promise((resolve) => {
+      const child = spawn(process.execPath, [script, ...args], {
+        cwd: dir,
+        env: { PATH: process.env.PATH, SystemRoot: process.env.SystemRoot },
+      });
+      let stdout = '';
+      let stderr = '';
+      child.stdout.on('data', (d) => (stdout += d));
+      child.stderr.on('data', (d) => (stderr += d));
+      child.on('close', (code) => resolve({ code, stdout, stderr }));
+    });
+  try {
+    writeFileSync(join(dir, '.env'), 'PCLOUD_AUTH=secret-value\n');
+    assert.equal((await run(['env', 'keygen'])).code, 0);
+    const result = await run(['env', 'encrypt']);
+    assert.equal(result.code, 0, result.stderr);
+    assert.match(result.stdout, /PCLOUD_AUTH=enc:v1:/);
+    assert.doesNotMatch(result.stdout, /secret-value/);
+    // The file itself is untouched without --in-place.
+    assert.match(readFileSync(join(dir, '.env'), 'utf8'), /PCLOUD_AUTH=secret-value/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('CLI: an explicit --env path that does not exist is an error, not a silent fallback', async () => {
+  const { startCliHarness } = await import('./cli-harness.js');
+  const h = await startCliHarness();
+  try {
+    const res = await h.run(['--env', join(h.dir, 'missing.env'), 'list']);
+    assert.notEqual(res.code, 0, 'missing --env file must fail');
+    assert.match(res.stderr + res.stdout, /Cannot read env file/);
+  } finally {
+    await h.close();
+  }
+});
+
+test('CLI: --overwrite=0/false/no/off all disable overwriting', async () => {
+  const { startCliHarness } = await import('./cli-harness.js');
+  const h = await startCliHarness();
+  try {
+    const file = join(h.dir, 'payload.bin');
+    const { writeFileSync } = await import('node:fs');
+    writeFileSync(file, 'data');
+    const first = await h.run(['upload', file, '--name', 'ow/test.bin', '--json']);
+    assert.equal(first.code, 0, first.stderr);
+    for (const value of ['0', 'false', 'no', 'off']) {
+      const res = await h.run(['upload', file, '--name', 'ow/test.bin', `--overwrite=${value}`, '--json']);
+      assert.notEqual(res.code, 0, `--overwrite=${value} must reject an existing name`);
+    }
+  } finally {
+    await h.close();
+  }
+});
+
 test('CLI: env show never prints key variables', async () => {
   const { mkdtempSync, writeFileSync, rmSync } = await import('node:fs');
   const { tmpdir } = await import('node:os');

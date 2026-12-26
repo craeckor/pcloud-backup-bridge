@@ -71,6 +71,11 @@ services:
       UI_BRIDGE_URL: http://pcloud-backup:8787
       UI_ENV_FILE: /config/.env
       UI_DATA_DIR: /data
+      # The unauthenticated read API (GET /api/overview, /api/backups, ...)
+      # exposes account email, quota, backup names/sizes/hashes and the folder
+      # tree. Leave this false unless the dashboard is reachable only from a
+      # trusted network; set true to expose the read API without a session.
+      UI_PUBLIC_READ: "false"
       # Set UI_ADMIN_USERNAME/UI_ADMIN_PASSWORD for the first sign-in, or create
       # users with `docker compose exec ui node bin/pcloud-ui.js user add <name>`.
     ports:
@@ -78,12 +83,13 @@ services:
       # remote access (set UI_COOKIE_SECURE=true / UI_TRUST_PROXY=true then).
       - "127.0.0.1:8788:8788"
     volumes:
-      # Same config directory as the bridge, read-write, exactly as for the
-      # bridge: the UI holds no env writer today, but mounting it read-only
-      # would surface as a confusing EROFS if the dashboard ever needs to
-      # write (and the bridge may rewrite the file at any time). Mount the
-      # DIRECTORY, not single files: atomic writes replace the inode.
-      - ./config:/config
+      # The `serve` process only READS `/config/.env`, so mount it read-only:
+      # the UI has no business writing the bridge's config or touching the
+      # env private key. (Run `env keygen`/`env encrypt --in-place` as a
+      # one-shot `docker compose run --rm -v ./config:/config ui ...` when you
+      # actually need to write.) Mount the DIRECTORY, not single files: the
+      # bridge rewrites the file via atomic rename, which replaces the inode.
+      - ./config:/config:ro
       # Dashboard users (Argon2id hashes) and sessions. Must be writable by
       # uid 100 / gid 101.
       - ./ui-data:/data
@@ -92,6 +98,8 @@ services:
       - /tmp:size=32m
     security_opt:
       - no-new-privileges:true
+    cap_drop:
+      - ALL
     healthcheck:
       test:
         - CMD

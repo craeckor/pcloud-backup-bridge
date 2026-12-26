@@ -84,6 +84,20 @@ test('stale upstream marks the bridge degraded', () => {
   assert.match(s.reasons[0], /no successful pCloud call/);
 });
 
+test('a rejected credential stays error even after the stale window elapses', () => {
+  // Regression: the staleness branch ran unconditionally after the authFailed
+  // branch, so once staleAfterMs passed it overwrote 'error' with 'degraded'
+  // and /health answered 200 instead of 503 with a dead token.
+  const h = new HealthMonitor({ staleAfterMs: 1000 });
+  h.recordSuccess('userinfo');
+  h.lastSuccessAt = Date.now() - 5000;
+  h.recordFailure(authError(), 'userinfo');
+  h.lastSuccessAt = Date.now() - 5000;
+  const s = h.snapshot();
+  assert.equal(s.status, 'error');
+  assert.equal(s.upstream.authFailed, true);
+});
+
 test('no successful call since startup becomes degraded once stale', () => {
   const h = new HealthMonitor({ staleAfterMs: 1000, degradedAfterFailures: 99 });
   h.startedAt = Date.now() - 5000;

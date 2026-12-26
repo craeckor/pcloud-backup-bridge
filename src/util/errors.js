@@ -102,6 +102,11 @@ export function fromPCloud(payload, method) {
   else if (code >= 6000 && code < 8000) status = 400;
   else if (code >= 2000 && code < 3000) status = 400;
   else if (code >= 3000 && code < 4000) status = 502;
+  // 19xx is the transient sync class (docs.pcloud.com/errors: "safe to retry
+  // the request later"), retried by the client. When retries are exhausted the
+  // caller must see an upstream failure (502), not a 400 that says its request
+  // was malformed.
+  else if (code >= 1900 && code < 2000) status = 502;
   else if (code >= 1000 && code < 2000) status = 400;
 
   return new AppError(message, {

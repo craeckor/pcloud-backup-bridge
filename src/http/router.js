@@ -21,7 +21,11 @@ export function withStallDetection(req, stallTimeoutMs) {
   const controller = new AbortController();
   let timer = null;
   const rearm = () => {
-    if (timer) clearTimeout(timer);
+    // One reusable Timeout: refresh() avoids allocating a timer per chunk.
+    if (timer) {
+      timer.refresh();
+      return;
+    }
     timer = setTimeout(() => {
       // Abort *and* destroy: aborting alone does not necessarily reject a
       // pending read on an IncomingMessage, so the consumer could hang on a
@@ -286,14 +290,26 @@ export function buildRouter({ store, config, logger, startedAt, health }) {
     // wrote into a destroyed response, waited for a drain that never came, and
     // held its concurrency slot forever.
     let clientGone = false;
+    const openController = new AbortController();
     const onEarlyClose = () => {
       clientGone = true;
+      openController.abort(new Error('client disconnected'));
     };
     res.once('close', onEarlyClose);
 
-    const { stream, result, metadata } = await store.open(fileid);
-    if (clientGone || res.destroyed) {
+    let opened;
+    try {
+      opened = await store.open(fileid, { signal: openController.signal });
+    } catch (err) {
       res.off('close', onEarlyClose);
+      // A disconnect during the header wait aborts the fetch; there is no
+      // socket left to report to.
+      if (clientGone || res.destroyed) return null;
+      throw err;
+    }
+    res.off('close', onEarlyClose);
+    const { stream, result, metadata } = opened;
+    if (clientGone || res.destroyed) {
       stream.destroy(new Error('client disconnected'));
       res.destroy();
       return null;
@@ -390,9 +406,21 @@ export function buildRouter({ store, config, logger, startedAt, health }) {
     return store.remove(fileid);
   });
 
-  router.post('/api/v1/backups/:id/verify', async ({ params }) => {
+  router.post('/api/v1/backups/:id/verify', async ({ params, res }) => {
     const fileid = parseFileId(params.id);
-    return store.verify(fileid);
+    // Verify streams the whole object through the bridge. A client that
+    // disconnects mid-verify must not leave it reading a multi-GB backup to
+    // completion while holding a concurrency slot and an upstream socket.
+    const controller = new AbortController();
+    const onClose = () => {
+      if (!res.writableFinished) controller.abort(new Error('client disconnected'));
+    };
+    res.once('close', onClose);
+    try {
+      return await store.verify(fileid, { signal: controller.signal });
+    } finally {
+      res.off('close', onClose);
+    }
   });
 
   router.get('/api/v1/backups/:id/revisions', async ({ params }) => {

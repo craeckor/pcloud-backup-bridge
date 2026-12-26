@@ -122,7 +122,7 @@ function readTextFile(file) {
 }
 
 function writeTextFile(file, text) {
-  const mode = existsSync(file) ? statSync(file).mode & 0o777 : undefined;
+  const mode = existsSync(file) ? statSync(file).mode & 0o777 : 0o600;
   writeFileAtomicSync(file, text, { mode });
 }
 
@@ -210,8 +210,22 @@ async function readPassword(flags, { confirm = false } = {}) {
   return first;
 }
 
+/**
+ * Key file explicitly configured for the dashboard: `--key-file` wins, then
+ * UI_ENV_KEY_FILE, then PCB_ENV_KEY_FILE. resolveEnvKey handles the env vars
+ * itself, but keygen/create need the path directly.
+ */
+function keyFileOption(flags) {
+  return (
+    flags['key-file'] ||
+    String(process.env.UI_ENV_KEY_FILE || '').trim() ||
+    String(process.env.PCB_ENV_KEY_FILE || '').trim() ||
+    undefined
+  );
+}
+
 function keyContext(flags, file) {
-  return resolveEnvKey({ envFile: file, env: process.env, keyFile: flags['key-file'] });
+  return resolveEnvKey({ envFile: file, env: process.env, keyFile: keyFileOption(flags) });
 }
 
 function ensureKeyForFile(flags, file, { create = false } = {}) {
@@ -224,7 +238,7 @@ function ensureKeyForFile(flags, file, { create = false } = {}) {
         { status: 400, code: 'env_key_missing' },
       );
     }
-    const created = createEnvKeyFile({ envFile: file, keyFile: flags['key-file'], force: Boolean(flags.force) });
+    const created = createEnvKeyFile({ envFile: file, keyFile: keyFileOption(flags), force: Boolean(flags.force) });
     key = { privateKey: created.privateKey, publicKey: created.publicKey, keyFile: created.path };
   }
   return key;
@@ -236,7 +250,7 @@ async function runEnvCommand({ flags, positional }) {
   const file = envFileFor(flags, rest);
 
   if (sub === 'keygen') {
-    const created = createEnvKeyFile({ envFile: file, keyFile: flags['key-file'], force: Boolean(flags.force) });
+    const created = createEnvKeyFile({ envFile: file, keyFile: keyFileOption(flags), force: Boolean(flags.force) });
     const payload = { path: created.path, publicKey: created.publicKey };
     out(
       flags,

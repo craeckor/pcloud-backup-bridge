@@ -121,9 +121,9 @@ disagree, CONTRIBUTING.md is authoritative and this list is stale.
    the stream in `encryptStream` when `encryption.enabled`. Nothing in
    `src/http/` may stream a plaintext body straight to `client.uploadFile`.
 2. **`uploadFile` requires an exact `Content-Length`.** The live endpoint
-   answers chunked uploads with HTTP 501 (the public docs allow omitting it, so
-   this is an observed quirk). Hence `containerSize()` and, for unknown-size
-   uploads, `spoolToTemp()`.
+   answers chunked uploads with HTTP 501 (the public `uploadfile` page does not
+   specify `Content-Length`; this is an observed endpoint quirk). Hence
+   `containerSize()` and, for unknown-size uploads, `spoolToTemp()`.
 3. **OAuth tokens go in `access_token=`, legacy tokens in `auth=`.** Sending an
    OAuth token as `auth` returns result `2000`. See
    `PCloudClient._tokenParam`.

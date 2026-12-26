@@ -1,7 +1,7 @@
 import { createServer } from 'node:http';
-import { readFileSync, existsSync, statSync } from 'node:fs';
+import { createReadStream, existsSync, statSync } from 'node:fs';
 import { extname, resolve, sep } from 'node:path';
-import { AppError, badRequest, notFound, unauthorized } from './util/errors.js';
+import { AppError, badRequest, forbidden, notFound, unauthorized } from './util/errors.js';
 import { createLogger } from './util/log.js';
 import { safeMessage } from './util/redact.js';
 import { loadUiConfig } from './config.js';
@@ -53,10 +53,33 @@ function canonicalPath(pathname) {
 
 function clientIp(req, { trustProxy = false } = {}) {
   if (trustProxy) {
-    const forwarded = String(req.headers['x-forwarded-for'] || '').split(',')[0].trim();
-    if (forwarded) return forwarded;
+    // The right-most entry is the address the nearest proxy saw. Taking the
+    // left-most one let an attacker send `X-Forwarded-For: 1.2.3.4` and get a
+    // fresh rate-limit bucket on every request, bypassing login throttling.
+    const forwarded = String(req.headers['x-forwarded-for'] || '')
+      .split(',')
+      .map((part) => part.trim())
+      .filter(Boolean)
+      .pop();
+    if (forwarded) return forwarded.replace(/:\d+$/, '');
   }
   return req.socket?.remoteAddress || 'unknown';
+}
+
+/** Rejects a cross-origin write request that carries an Origin header. */
+function assertSameOrigin(req) {
+  const origin = req.headers.origin;
+  if (!origin) return; // curl, server-to-server, same-origin navigation
+  let originHost;
+  try {
+    originHost = new URL(origin).host;
+  } catch {
+    originHost = null;
+  }
+  const host = String(req.headers.host || '');
+  if (!originHost || !host || originHost !== host) {
+    throw forbidden('Cross-origin request refused');
+  }
 }
 
 function safeFilename(name, fallback = 'backup.bin') {
@@ -136,18 +159,37 @@ export async function createUiApp({
 
   const startedAt = Date.now();
 
-  const requireSession = async (req) => {
+  /**
+   * Resolves the session cookie to a live session, or null.
+   *
+   * Shared by requireSession and /auth/status so both agree: a session whose
+   * user was removed/disabled (including by the CLI in another process) or
+   * whose password changed is not authenticated.
+   */
+  const resolveSession = async (req) => {
     const cookies = parseCookies(req.headers.cookie);
     const token = cookies[SESSION_COOKIE];
-    if (!token) throw unauthorized('Sign in to continue');
+    if (!token) return null;
     const session = await sessionStore.verify(token);
-    if (!session) throw unauthorized('Session expired, sign in again');
-    // A session survives in sessions.json across restarts; it must stop working
-    // when the user is removed, disabled or has had their password changed.
+    if (!session) return null;
     const account = userStore.findById(session.userId);
-    if (!account || account.disabled) throw unauthorized('Session expired, sign in again');
+    if (!account || account.disabled) return null;
     const changedAt = Date.parse(account.passwordChangedAt || '') || 0;
-    if (changedAt > session.createdAt) throw unauthorized('Session expired, sign in again');
+    if (changedAt > session.createdAt) return null;
+    return { session, token };
+  };
+
+  const requireSession = async (req) => {
+    const resolved = await resolveSession(req);
+    if (!resolved) {
+      const cookies = parseCookies(req.headers.cookie);
+      throw unauthorized(cookies[SESSION_COOKIE] ? 'Session expired, sign in again' : 'Sign in to continue');
+    }
+    const { session, token } = resolved;
+    // Slide the session expiry on any authenticated activity. Previously only
+    // GET /auth/session touched it, which the dashboard never calls, so the
+    // documented sliding TTL behaved like an absolute one.
+    await sessionStore.touch(token).catch(() => {});
     req._pcbUiSession = session;
     return session;
   };
@@ -161,6 +203,13 @@ export async function createUiApp({
     const routePath = canonicalPath(pathname);
 
     // ---------------------------------------------------------------- reads
+    // When UI_PUBLIC_READ=false the read surface requires a signed-in session.
+    // The default stays unauthenticated for loopback-only deployments; see
+    // ui/README.md and the compose file for the exposure this implies.
+    const readGuarded = !cfg.publicRead;
+    if (readGuarded && routePath.startsWith('/api/') && method === 'GET') {
+      await requireSession(req);
+    }
     if (routePath === '/api/overview' && method === 'GET') {
       const [health, info, backups, folders] = await Promise.allSettled([
         bridgeClient.health(),
@@ -211,12 +260,10 @@ export async function createUiApp({
 
     // ----------------------------------------------------------------- auth
     if (pathname === '/auth/status' && method === 'GET') {
-      const cookies = parseCookies(req.headers.cookie);
-      const token = cookies[SESSION_COOKIE];
-      const session = token ? await sessionStore.verify(token) : null;
+      const resolved = await resolveSession(req);
       return {
-        authenticated: Boolean(session),
-        user: session ? { username: session.username } : null,
+        authenticated: Boolean(resolved),
+        user: resolved ? { username: resolved.session.username } : null,
         usersConfigured: userStore.count() > 0,
       };
     }
@@ -269,8 +316,6 @@ export async function createUiApp({
 
     if (pathname === '/auth/session' && method === 'GET') {
       const session = await requireSession(req);
-      const cookies = parseCookies(req.headers.cookie);
-      await sessionStore.touch(cookies[SESSION_COOKIE]).catch(() => {});
       return {
         user: { username: session.username },
         expiresAt: new Date(session.expiresAt).toISOString(),
@@ -303,7 +348,7 @@ export async function createUiApp({
     if (deleteMatch && method === 'DELETE') {
       const session = await requireSession(req);
       const fileid = parseFileId(deleteMatch[1]);
-      const body = await readJson(req, { limit: 16 * 1024 }).catch(() => ({}));
+      const body = await readJson(req, { limit: 16 * 1024 });
       await confirmIdentity(req, res, userStore, loginLimiter, cfg, session, body, 'delete a backup');
       const result = await bridgeClient.remove(fileid);
       log.info('Backup deleted via UI', { id: fileid, username: session.username });
@@ -359,7 +404,9 @@ export async function createUiApp({
           const { done, value } = await reader.read();
           if (done) break;
           if (res.destroyed || res.writableEnded) throw new Error('client disconnected');
-          if (!res.write(Buffer.from(value))) {
+          // `value` is already a Uint8Array; res.write accepts it directly.
+          // Wrapping it in Buffer.from() copied every chunk (1 GiB per GiB).
+          if (!res.write(value)) {
             await new Promise((resolve, reject) => {
               const onDrain = () => {
                 res.off('close', onClose);
@@ -384,9 +431,8 @@ export async function createUiApp({
       } finally {
         cleanup?.();
         res.off('close', onClientClose);
-        if (!ok) controller.abort(new Error('download failed'));
-        else {
-          // Drain any trailing body so the bridge socket is reusable.
+        if (!ok) {
+          controller.abort(new Error('download failed'));
           bridgeRes.body?.cancel?.().catch?.(() => {});
         }
       }
@@ -422,6 +468,10 @@ export async function createUiApp({
     }
 
     try {
+      // A state-changing request carrying a foreign Origin is a CSRF attempt.
+      // SameSite=Strict already stops the cookie from riding along, but the
+      // /auth/login endpoint needs no cookie and an Origin check is cheap.
+      if (req.method !== 'GET' && req.method !== 'HEAD') assertSameOrigin(req);
       const result = await route(req, res, url);
       if (result === null) return;
       if (result && typeof result === 'object' && 'status' in result && 'body' in result) {
@@ -506,7 +556,14 @@ function settlement(result) {
 function isHttpsRequest(req, trustProxy) {
   if (req.socket?.encrypted) return true;
   if (!trustProxy) return false;
-  return String(req.headers['x-forwarded-proto'] || '').split(',')[0].trim() === 'https';
+  // Same right-most rule as clientIp: a proxy appends its own observation.
+  return (
+    String(req.headers['x-forwarded-proto'] || '')
+      .split(',')
+      .map((part) => part.trim())
+      .filter(Boolean)
+      .pop()?.toLowerCase() === 'https'
+  );
 }
 
 function serveStatic(req, res, pathname, staticDir) {
@@ -523,15 +580,29 @@ function serveStatic(req, res, pathname, staticDir) {
   const root = resolve(staticDir);
   const target = resolve(root, `.${relative}`);
   if (target !== root && !target.startsWith(`${root}${sep}`)) return false;
-  if (!existsSync(target) || !statSync(target).isFile()) return false;
-  const data = readFileSync(target);
+  if (!existsSync(target)) return false;
+  let info;
+  try {
+    info = statSync(target);
+  } catch {
+    return false;
+  }
+  if (!info.isFile()) return false;
   const type = MIME_TYPES[extname(target).toLowerCase()] || 'application/octet-stream';
-  const headers = {
+  res.writeHead(200, {
     'Content-Type': type,
-    'Content-Length': String(data.length),
+    'Content-Length': String(info.size),
     'Cache-Control': relative === '/index.html' ? 'no-cache' : 'public, max-age=31536000, immutable',
-  };
-  res.writeHead(200, headers);
-  res.end(req.method === 'HEAD' ? undefined : data);
+  });
+  if (req.method === 'HEAD') {
+    res.end();
+    return true;
+  }
+  // Stream instead of readFileSync: the built JS bundle is a few hundred KB
+  // and reading it synchronously on every page load blocked the event loop
+  // while backups were streaming.
+  const stream = createReadStream(target);
+  stream.on('error', () => res.destroy());
+  stream.pipe(res);
   return true;
 }

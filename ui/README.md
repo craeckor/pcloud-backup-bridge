@@ -16,7 +16,8 @@ dependencies (`@node-rs/argon2`, React, Tailwind CSS, shadcn-style components).
   time, source, encryption state, search and folder filtering.
 - **Verify / download / delete** — each action asks for the signed-in user's
   username and password again before it runs.
-- **Read API (unauthenticated)** — list backups, folders and server health.
+- **Read API** — list backups, folders and server health (unauthenticated by
+  default; `UI_PUBLIC_READ=false` requires a session).
 - **Write API (authenticated)** — verify a backup, download it or delete it.
 
 ## Requirements
@@ -63,7 +64,10 @@ node bin/pcloud-ui.js user remove alice
 
 - Sessions live in an `HttpOnly`, `SameSite=Strict` cookie (`Secure` when the
   request is HTTPS). Changing a password or removing a user invalidates existing
-  sessions on the next request.
+  sessions on the next request. The running server re-reads `users.json` and
+  `sessions.json` when they change on disk, so `user add|passwd|remove` from the
+  CLI (or another container) takes effect without a restart; writes are
+  serialised with the same `<file>.lock` protocol as the env file.
 - Failed logins and failed action confirmations are rate limited per
   IP + username (`UI_LOGIN_MAX_FAILURES`, `UI_LOGIN_WINDOW_MS`,
   `UI_LOGIN_LOCKOUT_MS`).
@@ -82,7 +86,8 @@ node bin/pcloud-ui.js env decrypt               # print a decrypted copy
 ```
 
 `UI_ENV_FILE` (or `PCB_ENV_FILE`) selects the file; `--env <path>` overrides it.
-Real environment variables still win over file values. `PCB_ENV_*` key
+`UI_ENV_KEY_FILE` (or `PCB_ENV_KEY_FILE`, or `--key-file`) selects the key
+file. Real environment variables still win over file values. `PCB_ENV_*` key
 variables and empty values are never encrypted.
 
 Because the bridge and the dashboard share `/config/.env` and may both rewrite
@@ -97,7 +102,16 @@ reload is the bridge's job.
 
 All endpoints are same-origin. JSON errors are `{ "error": { "code", "message" } }`.
 
-### Read surface — no authentication
+### Read surface — no authentication by default
+
+The read surface exposes the pCloud account email, quota, backup folder,
+backup names/sizes/hashes and the folder tree. It is unauthenticated by
+default for the documented loopback-only deployment; **set
+`UI_PUBLIC_READ=false` to require a session** (the shipped
+`docker-compose.yml` does). If you put the dashboard behind a reverse proxy,
+also set `UI_COOKIE_SECURE=true` / `UI_TRUST_PROXY=true`, and note that when
+`UI_TRUST_PROXY` is on the rate limiter uses the right-most
+`X-Forwarded-For` entry — your proxy must overwrite/append that header.
 
 | Endpoint | Returns |
 | --- | --- |
@@ -146,6 +160,7 @@ See [`.env.example`](.env.example) for the full list. The important ones:
 | `UI_ADMIN_USERNAME` / `UI_ADMIN_PASSWORD` | — | First user (empty store only) |
 | `UI_SESSION_TTL_MS` | `43200000` (12 h) | Sliding session lifetime |
 | `UI_COOKIE_SECURE` / `UI_TRUST_PROXY` | `false` | HTTPS cookie / reverse proxy |
+| `UI_PUBLIC_READ` | `true` (compose: `false`) | Allow the read API without a session |
 | `UI_ARGON2_*` | `19456` / `2` / `1` | Argon2id memory (KiB), passes, parallelism |
 | `UI_LOGIN_*` | `10` / `900000` / `900000` | Failure limit, window, lockout |
 
@@ -176,4 +191,5 @@ docker compose up -d --build
 Inside Compose the dashboard reaches the bridge at `http://pcloud-backup:8787`.
 Put a TLS-terminating reverse proxy in front for remote access and set
 `UI_COOKIE_SECURE=true` (and `UI_TRUST_PROXY=true` if the proxy forwards
-`X-Forwarded-*`).
+`X-Forwarded-*` — the rate limiter then keys on the right-most
+`X-Forwarded-For` entry, so the proxy must overwrite or append that header).

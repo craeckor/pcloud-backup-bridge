@@ -361,12 +361,16 @@ function lockIsStaleSync(lockPath, staleMs) {
  */
 export function withEnvFileLockSync(path, fn, { timeoutMs = 5000, staleMs = 30_000 } = {}) {
   const lockPath = `${path}.lock`;
+  // A unique token in the lock body proves ownership on release: if this
+  // holder ever stalls past staleMs and another process reclaims the lock, the
+  // original holder must NOT unlink the new holder's lock.
+  const token = `${process.pid}-${Date.now()}-${Math.random().toString(16).slice(2)}`;
   const started = Date.now();
   for (;;) {
     try {
       const fd = openSync(lockPath, 'wx', 0o600);
       try {
-        writeSync(fd, `${hostname()}\n${process.pid}\n${new Date().toISOString()}\n`);
+        writeSync(fd, `${hostname()}\n${process.pid}\n${token}\n${new Date().toISOString()}\n`);
       } finally {
         closeSync(fd);
       }
@@ -394,7 +398,7 @@ export function withEnvFileLockSync(path, fn, { timeoutMs = 5000, staleMs = 30_0
     return fn();
   } finally {
     try {
-      unlinkSync(lockPath);
+      if (readFileSync(lockPath, 'utf8').includes(token)) unlinkSync(lockPath);
     } catch {
       // best effort
     }
@@ -418,12 +422,13 @@ async function lockIsStale(lockPath, staleMs) {
  */
 export async function withEnvFileLock(path, fn, { timeoutMs = 5000, staleMs = 30_000 } = {}) {
   const lockPath = `${path}.lock`;
+  const token = `${process.pid}-${Date.now()}-${Math.random().toString(16).slice(2)}`;
   const started = Date.now();
   let handle = null;
   for (;;) {
     try {
       handle = await open(lockPath, 'wx', 0o600);
-      await handle.writeFile(`${hostname()}\n${process.pid}\n${new Date().toISOString()}\n`, 'utf8');
+      await handle.writeFile(`${hostname()}\n${process.pid}\n${token}\n${new Date().toISOString()}\n`, 'utf8');
       break;
     } catch (err) {
       if (err.code !== 'EEXIST') throw err;
@@ -444,7 +449,14 @@ export async function withEnvFileLock(path, fn, { timeoutMs = 5000, staleMs = 30
     return await fn();
   } finally {
     await handle?.close().catch(() => {});
-    await rm(lockPath, { force: true }).catch(() => {});
+    // Only remove the lock when it is still ours: if a stalled holder had it
+    // reclaimed, unlinking would delete the new owner's lock.
+    try {
+      const body = await readFile(lockPath, 'utf8');
+      if (body.includes(token)) await rm(lockPath, { force: true }).catch(() => {});
+    } catch {
+      // best effort
+    }
   }
 }
 

@@ -8,29 +8,60 @@ export const ARGON2_ALGORITHM = Algorithm?.Argon2id ?? 2;
 export const ARGON2_OUTPUT_LEN = 32;
 
 /**
+ * Caps concurrent Argon2 derivations.
+ *
+ * Each derivation allocates `memoryCost` KiB (19 MiB default, up to 1 GiB by
+ * config) and every authenticated request verifies the session token. Without
+ * a cap a burst of requests (many dashboard tabs polling, or an attacker with
+ * a valid cookie) multiplies that transient allocation. The bridge serialises
+ * its scrypt for the same reason.
+ */
+const MAX_CONCURRENT_ARGON2 = 4;
+let argon2Active = 0;
+const argon2Waiters = [];
+
+async function withArgon2Slot(fn) {
+  if (argon2Active >= MAX_CONCURRENT_ARGON2) {
+    await new Promise((resolve) => argon2Waiters.push(resolve));
+  }
+  argon2Active += 1;
+  try {
+    return await fn();
+  } finally {
+    argon2Active -= 1;
+    const next = argon2Waiters.shift();
+    if (next) next();
+  }
+}
+
+/**
  * Hashes a password or session token with Argon2id.
  *
  * Passwords and session tokens are never stored in plaintext: only the PHC
  * string returned here is persisted (users.json / sessions.json).
  */
 export async function hashSecret(secret, params) {
-  return hash(String(secret), {
-    algorithm: ARGON2_ALGORITHM,
-    memoryCost: params.memoryCost,
-    timeCost: params.timeCost,
-    parallelism: params.parallelism,
-    outputLen: ARGON2_OUTPUT_LEN,
-  });
+  return withArgon2Slot(() =>
+    hash(String(secret), {
+      algorithm: ARGON2_ALGORITHM,
+      memoryCost: params.memoryCost,
+      timeCost: params.timeCost,
+      parallelism: params.parallelism,
+      outputLen: ARGON2_OUTPUT_LEN,
+    }),
+  );
 }
 
 /** Constant-time-ish verification through the native Argon2 verifier. */
 export async function verifySecret(encoded, secret) {
   if (typeof encoded !== 'string' || !encoded.startsWith('$argon2')) return false;
-  try {
-    return await verify(encoded, String(secret));
-  } catch {
-    return false;
-  }
+  return withArgon2Slot(async () => {
+    try {
+      return await verify(encoded, String(secret));
+    } catch {
+      return false;
+    }
+  });
 }
 
 /** True when a stored hash was produced with weaker/different parameters. */

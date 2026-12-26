@@ -197,7 +197,9 @@ function writeTextFile(file, text) {
   } catch {
     mode = undefined;
   }
-  writeFileAtomicSync(file, text, { mode });
+  // Credential-bearing file: default to 0600 when the existing mode is unknown
+  // rather than inheriting the default umask.
+  writeFileAtomicSync(file, text, { mode: mode ?? 0o600 });
 }
 
 function isEnvKeyVar(name) {
@@ -307,6 +309,9 @@ async function runEnvCommand({ flags, positional }) {
       } else {
         encrypted = encryptEnvText(text, key.publicKey).text;
         changed = encrypted !== text;
+        // Without --in-place the encrypted document goes to stdout, like
+        // `env decrypt` and the dashboard CLI.
+        process.stdout.write(encrypted.endsWith('\n') ? encrypted : `${encrypted}\n`);
       }
       if (flags.verbose || flags.json) {
         const plaintext = listPlaintextKeys(text);
@@ -526,10 +531,12 @@ async function main() {
   // `PCLOUD_AUTH=... node bin/pcloud-backup.js ...` still overrides the file.
   // `serve` keeps the manager so it can watch for changes and re-apply them
   // without a restart.
+  const explicitEnv = Object.prototype.hasOwnProperty.call(flags, 'env');
   const dotenv = loadDotEnv({
-    path: Object.prototype.hasOwnProperty.call(flags, 'env')
-      ? flags.env || undefined
-      : process.env.PCB_ENV_FILE,
+    path: explicitEnv ? flags.env || undefined : process.env.PCB_ENV_FILE,
+    // An explicitly passed `--env <path>` that does not exist is an error, not
+    // a silent fallback to ./.env (the dashboard CLI already behaves this way).
+    required: explicitEnv && Boolean(flags.env || process.env.PCB_ENV_FILE),
     keyFile: flags['key-file'],
     watch: command === 'serve',
     encryptPlaintext: command === 'serve',
@@ -917,7 +924,11 @@ async function main() {
           source: flags.source,
           note: flags.note,
           createdAt: flags['created-at'],
-          overwrite: flags.overwrite !== 'false',
+          // Same truthiness as every other CLI boolean: --overwrite=false,
+          // --overwrite=0, --overwrite=no, --overwrite=off all disable it.
+          overwrite: !['false', '0', 'no', 'off'].includes(
+            String(flags.overwrite ?? 'true').trim().toLowerCase(),
+          ),
           onProgress: progress?.onProgress,
         });
       } finally {

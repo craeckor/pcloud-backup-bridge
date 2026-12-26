@@ -10,6 +10,9 @@ export function parseCookies(header) {
     const name = part.slice(0, index).trim();
     const value = part.slice(index + 1).trim();
     if (!name) continue;
+    // Never let a cookie name touch the prototype chain (`__proto__`,
+    // `constructor`, `prototype`), matching the env parser's key guard.
+    if (name === '__proto__' || name === 'constructor' || name === 'prototype') continue;
     // Cookie values are small ASCII tokens; anything else is ignored rather
     // than decoded into a surprising shape.
     let decoded = value;

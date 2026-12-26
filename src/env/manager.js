@@ -364,14 +364,22 @@ export class EnvManager {
           // text returned here becomes the snapshot, so this process does not
           // later mistake the other process's change for a fresh edit. Re-resolve
           // the key too: the other process may have rotated an inline key pair.
-          ({ text: nextText, changed, key: lockedKey } = withEnvFileLockSync(file, () => {
-            const current = existsSync(file) ? readFileSync(file, 'utf8') : text;
-            const currentKey = this._getKey(file, current, { forceReload: true });
-            if (!currentKey.publicKey) return { text: current, changed: false, key: currentKey };
-            const result = encryptEnvText(current, currentKey.publicKey);
-            if (result.changed) writeFileAtomicSync(file, result.text, { mode: tryMode(file) });
-            return { ...result, key: currentKey };
-          }));
+          ({ text: nextText, changed, key: lockedKey } = withEnvFileLockSync(
+            file,
+            () => {
+              const current = existsSync(file) ? readFileSync(file, 'utf8') : text;
+              const currentKey = this._getKey(file, current, { forceReload: true });
+              if (!currentKey.publicKey) return { text: current, changed: false, key: currentKey };
+              const result = encryptEnvText(current, currentKey.publicKey);
+              if (result.changed) writeFileAtomicSync(file, result.text, { mode: tryMode(file) ?? 0o600 });
+              return { ...result, key: currentKey };
+            },
+            // This runs inside a synchronous file-watcher callback. Waiting the
+            // full 5 s (with Atomics.wait) for a lock held by the dashboard CLI
+            // would freeze every in-flight upload/download on the bridge's event
+            // loop. Give up quickly; the next change event retries.
+            { timeoutMs: 250 },
+          ));
           if (changed) encrypted = true;
         } catch (err) {
           this.logger?.warn('Could not encrypt plaintext .env values', {
@@ -440,7 +448,7 @@ export class EnvManager {
       if (!found) {
         doc.lines.push({ kind: 'assignment', raw: `${key}=${encoded}`, key, value: encoded, suffix: '' });
       }
-      writeFileAtomicSync(file, serializeEnvDocument(doc), { mode: tryMode(file) });
+      writeFileAtomicSync(file, serializeEnvDocument(doc), { mode: tryMode(file) ?? 0o600 });
       return file;
     });
   }

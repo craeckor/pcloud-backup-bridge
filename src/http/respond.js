@@ -14,7 +14,12 @@ export async function readBody(req, { limit = 1024 * 1024, stallTimeoutMs = 120_
   };
   const arm = () => {
     if (!stallTimeoutMs || stallTimeoutMs <= 0) return;
-    clear();
+    // Reuse one Timeout via refresh() instead of allocating a new timer per
+    // chunk: a multi-GB upload arrives in tens of thousands of chunks.
+    if (timer) {
+      timer.refresh();
+      return;
+    }
     timer = setTimeout(() => {
       stalled = new Error(`request body stalled: no data for ${stallTimeoutMs}ms`);
       req.destroy(stalled);

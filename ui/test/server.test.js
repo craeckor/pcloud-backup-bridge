@@ -329,6 +329,64 @@ test('an existing session stops working after a password change or user removal'
   }
 });
 
+test('a user change made by the CLI (another process) is picked up without a restart', async () => {
+  const ctx = await setup();
+  try {
+    const { cookie } = await ctx.login();
+    const alice = ctx.app.users.findByUsername('alice');
+    const removedAt = Date.now() + 1;
+    // Simulate `pcloud-ui user remove alice` in a separate process: rewrite the
+    // file behind the running server's back.
+    const { readFile, writeFile } = await import('node:fs/promises');
+    const file = ctx.app.config.usersFile;
+    const parsed = JSON.parse(await readFile(file, 'utf8'));
+    parsed.users = parsed.users.map((u) => ({ ...u, passwordChangedAt: new Date(removedAt).toISOString() }));
+    await writeFile(file, JSON.stringify(parsed, null, 2));
+    await new Promise((r) => setTimeout(r, 20));
+    // The changed passwordChangedAt invalidates the existing session at once.
+    assert.equal((await ctx.call('/auth/session', { cookie })).status, 401);
+    // And the new password is accepted by the running server.
+    await ctx.app.users.setPassword('alice', 'brand-new-password-9');
+    const oldLogin = await ctx.call('/auth/login', {
+      method: 'POST',
+      body: { username: 'alice', password: 'alice-password-123' },
+    });
+    assert.equal(oldLogin.status, 401);
+  } finally {
+    await ctx.close();
+  }
+});
+
+test('UI_PUBLIC_READ=false requires a session for the read API', async () => {
+  const { loadUiConfig } = await import('../server/config.js');
+  const cfg = loadUiConfig(
+    {
+      UI_HOST: '127.0.0.1',
+      UI_PORT: '0',
+      UI_BRIDGE_URL: 'http://127.0.0.1:1',
+      UI_BRIDGE_TOKEN: 'bridge-token',
+      UI_DATA_DIR: await mkdtemp(join(tmpdir(), 'pcb-ui-read-')),
+      UI_ADMIN_USERNAME: 'alice',
+      UI_ADMIN_PASSWORD: 'alice-password-123',
+      UI_ARGON2_MEMORY_KIB: '8192',
+      UI_PUBLIC_READ: 'false',
+    },
+    { requireBridgeToken: true },
+  );
+  const app = await createUiApp({ config: cfg, logger: silentLogger });
+  await listenFetchable(app.server);
+  const base = `http://127.0.0.1:${app.server.address().port}`;
+  try {
+    const anon = await fetch(`${base}/api/backups`);
+    assert.equal(anon.status, 401);
+    assert.equal(cfg.publicRead, false);
+  } finally {
+    app.server.closeAllConnections?.();
+    await new Promise((resolve) => app.server.close(resolve));
+    await rm(cfg.dataDir, { recursive: true, force: true });
+  }
+});
+
 test('the dashboard never forwards its bridge token to a failing upstream in an error', async () => {
   const ctx = await setup();
   try {

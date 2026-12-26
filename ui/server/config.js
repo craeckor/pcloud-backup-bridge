@@ -94,6 +94,11 @@ export function loadUiConfig(env = process.env, { requireBridgeToken = true } = 
     sessionTtlMs: int(env.UI_SESSION_TTL_MS, 12 * 60 * 60 * 1000),
     cookieSecure: bool(env.UI_COOKIE_SECURE, false),
     trustProxy: bool(env.UI_TRUST_PROXY, false),
+    // The read API (overview, backups, folders, metadata) is unauthenticated
+    // by default for a loopback-only deployment, which exposes the account
+    // email, quota, backup names/sizes/hashes and folder tree to anyone who
+    // can reach the port. Set UI_PUBLIC_READ=false to require a session.
+    publicRead: bool(env.UI_PUBLIC_READ, true),
     adminUsername: String(env.UI_ADMIN_USERNAME || '').trim(),
     adminPassword: String(env.UI_ADMIN_PASSWORD || ''),
     staticDir,
@@ -145,6 +150,7 @@ function validateConfig(config, { requireBridgeToken = true } = {}) {
     fail('BRIDGE_API_TOKEN (or UI_BRIDGE_TOKEN) must be set: the dashboard talks to the bridge on your behalf.');
   }
   if (config.bridgeTimeoutMs < 0) fail('UI_BRIDGE_TIMEOUT_MS must not be negative');
+  // publicRead is parsed as a strict boolean by bool(); no range check needed.
   if (config.bridgeHeadersTimeoutMs < 0) fail('UI_BRIDGE_HEADERS_TIMEOUT_MS must not be negative');
   if (config.verifyTimeoutMs < 0) fail('UI_VERIFY_TIMEOUT_MS must not be negative');
   if (config.sessionTtlMs < 60_000) fail('UI_SESSION_TTL_MS must be at least 60000 (1 minute)');

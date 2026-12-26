@@ -10,6 +10,7 @@ export class LoginLimiter {
     this.lockoutMs = lockoutMs;
     this.maxEntries = maxEntries;
     this.entries = new Map();
+    this._lastSweepAt = 0;
   }
 
   _key(ip, username) {
@@ -17,19 +18,32 @@ export class LoginLimiter {
   }
 
   _prune(now) {
+    // Only walk the map when it is over the cap or periodically: scanning
+    // 10k entries on every failed login is O(n) per request of an
+    // unauthenticated endpoint.
+    const dueForSweep = now - this._lastSweepAt > this.windowMs;
+    if (this.entries.size <= this.maxEntries && !dueForSweep) return;
+    this._lastSweepAt = now;
     for (const [key, entry] of this.entries) {
       if (entry.lockedUntil <= now && now - entry.firstAt > this.windowMs) {
         this.entries.delete(key);
       }
     }
-    if (this.entries.size > this.maxEntries) {
-      const excess = this.entries.size - this.maxEntries;
-      let removed = 0;
-      for (const key of this.entries.keys()) {
+    if (this.entries.size <= this.maxEntries) return;
+    // Evict entries that are not currently locked first, so cycling fresh
+    // key pairs cannot unlock a genuinely locked-out account.
+    let excess = this.entries.size - this.maxEntries;
+    for (const [key, entry] of this.entries) {
+      if (excess <= 0) break;
+      if (entry.lockedUntil <= now) {
         this.entries.delete(key);
-        removed += 1;
-        if (removed >= excess) break;
+        excess -= 1;
       }
+    }
+    for (const key of this.entries.keys()) {
+      if (excess <= 0) break;
+      this.entries.delete(key);
+      excess -= 1;
     }
   }
 

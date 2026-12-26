@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Readable, Transform, pipeline } from 'node:stream';
 import { once } from 'node:events';
-import { badRequest, conflict, notFound, payloadTooLarge, upstreamError } from '../util/errors.js';
+import { AppError, badRequest, conflict, notFound, payloadTooLarge, upstreamError } from '../util/errors.js';
 import { redact } from '../util/health.js';
 import { normaliseName } from '../util/bytes.js';
 import { trimTrailingSlashes } from '../util/text.js';
@@ -695,11 +695,22 @@ export class BackupStore {
 
     const controller = new AbortController();
     let timer = null;
+    let timeoutMessage = `no response within ${headersTimeoutMs}ms`;
     const arm = (message) => {
-      if (timer) clearTimeout(timer);
-      timer = headersTimeoutMs
-        ? setTimeout(() => controller.abort(new Error(message)), headersTimeoutMs)
-        : null;
+      timeoutMessage = message;
+      if (!headersTimeoutMs) {
+        if (timer) clearTimeout(timer);
+        timer = null;
+        return;
+      }
+      // Reuse one Timeout via refresh(): the watchdog is re-armed on every
+      // chunk while reading a range, and allocating a fresh timer per chunk
+      // churns GC on the metadata path.
+      if (timer) {
+        timer.refresh();
+        return;
+      }
+      timer = setTimeout(() => controller.abort(new Error(timeoutMessage)), headersTimeoutMs);
     };
     arm(`no response within ${headersTimeoutMs}ms`);
     let res;
@@ -947,12 +958,16 @@ export class BackupStore {
         uploadSize = plaintextSize;
       }
 
+      const createdUnix = Math.floor(Date.parse(createdAtIso) / 1000);
       payload = await this.client.uploadFile({
         folderid,
         filename: base,
         body: uploadBody,
         size: uploadSize,
-        mtime: Math.floor(Date.parse(createdAtIso) / 1000),
+        // docs.pcloud.com/methods/file/uploadfile.html: mtime sets the
+        // modified time; ctime sets the created time and requires mtime.
+        mtime: createdUnix,
+        ctime: createdUnix,
         renameIfExists: false,
         signal,
       });
@@ -1018,12 +1033,22 @@ export class BackupStore {
     const meta = stat.metadata;
     if (!meta || meta.isfolder) throw notFound(`Backup ${fileid} not found`);
     const rootId = await this.rootFolderId();
+    // `stat` returns the object's full path. When a region omits parentfolderid
+    // (or a parent's parentfolderid), this is a cheap authoritative scope check
+    // that does not depend on the recursive listing having observed the object
+    // yet (pCloud listings are eventually consistent right after an upload).
+    const pathInBackupFolder = () => {
+      const filePath = typeof meta.path === 'string' ? meta.path : '';
+      const root = trimTrailingSlashes(this.backupFolder || '');
+      return Boolean(filePath && root && filePath.startsWith(`${root}/`));
+    };
     if (meta.parentfolderid === undefined || meta.parentfolderid === null) {
       // stat may omit parentfolderid in some API regions; fall back to the
-      // authoritative listing of the backup tree.
+      // authoritative listing of the backup tree, or to the object path.
       const listed = await this.list({ withMetadata: false });
-      if (!listed.some((b) => b.id === fileid)) throw notFound(`Backup ${fileid} not found`);
-      return meta;
+      if (listed.some((b) => b.id === fileid)) return meta;
+      if (pathInBackupFolder()) return meta;
+      throw notFound(`Backup ${fileid} not found`);
     }
     // Walk parents up to the configured root, caching each relation. A cold
     // process needs one listfolder per nesting level, not a full tree scan.
@@ -1049,10 +1074,11 @@ export class BackupStore {
     if (parentId === rootId) return meta;
     if (walkComplete) throw notFound(`Backup ${fileid} not found`);
     // The API did not return parentfolderid for some folder on the path; fall
-    // back to the authoritative recursive listing of backupFolder.
+    // back to the authoritative recursive listing of backupFolder, or the path.
     const listed = await this.list({ withMetadata: false });
-    if (!listed.some((b) => b.id === fileid)) throw notFound(`Backup ${fileid} not found`);
-    return meta;
+    if (listed.some((b) => b.id === fileid)) return meta;
+    if (pathInBackupFolder()) return meta;
+    throw notFound(`Backup ${fileid} not found`);
   }
 
   /** Finds a direct child file by name inside a folder. */
@@ -1066,8 +1092,10 @@ export class BackupStore {
   /**
    * Opens a backup for reading. Returns a plaintext stream plus metadata.
    * @param {number} fileid
+   * @param {object} [options]
+   * @param {AbortSignal} [options.signal] aborts wait for headers AND the body
    */
-  async open(fileid) {
+  async open(fileid, { signal } = {}) {
     const meta = await this._assertInBackupFolder(fileid);
 
     // Determine the plaintext size BEFORE opening the download body. Doing it
@@ -1085,7 +1113,7 @@ export class BackupStore {
       }
     }
 
-    const { stream } = await this.client.downloadFile(fileid);
+    const { stream } = await this.client.downloadFile(fileid, { signal });
     const nodeStream = Readable.fromWeb(stream);
     // The handler destroys this stream when the client disconnects
     // (`stream.destroy(new Error('client disconnected'))`). Without a listener
@@ -1148,10 +1176,31 @@ export class BackupStore {
   // --------------------------------------------------------------- verify
 
   /** Verifies a stored backup by decrypting it and comparing checksums. */
-  async verify(fileid) {
-    const { stream, result } = await this.open(fileid);
+  async verify(fileid, { signal } = {}) {
+    const { stream, result } = await this.open(fileid, { signal });
     let bytes = 0;
-    for await (const chunk of stream) bytes += chunk.length;
+    if (signal) {
+      const onAbort = () => {
+        stream.destroy(new Error('client disconnected'));
+      };
+      signal.addEventListener('abort', onAbort, { once: true });
+      try {
+        for await (const chunk of stream) {
+          bytes += chunk.length;
+          if (signal.aborted) throw new Error('client disconnected');
+        }
+      } catch (err) {
+        stream.destroy();
+        if (signal.aborted) {
+          throw new AppError('Verification aborted', { status: 499, code: 'client_disconnected' });
+        }
+        throw err;
+      } finally {
+        signal.removeEventListener('abort', onAbort);
+      }
+    } else {
+      for await (const chunk of stream) bytes += chunk.length;
+    }
 
     if (!result) {
       // Unencrypted object: nothing to authenticate, just report the size.
@@ -1215,9 +1264,13 @@ export class BackupStore {
     const remove = [];
     for (const [dir, items] of groups) {
       const sorted = [...items].sort((a, b) => {
-        const ta = Date.parse(a.createdAt ?? a.modified ?? 0) || 0;
-        const tb = Date.parse(b.createdAt ?? b.modified ?? 0) || 0;
-        return tb - ta;
+        const ta = itemTimestampMs(a) || 0;
+        const tb = itemTimestampMs(b) || 0;
+        const d = tb - ta;
+        if (d !== 0) return d;
+        // Same timestamp (or both unknown): stable tie-break so ordering does
+        // not depend on listing order.
+        return String(a.name).localeCompare(String(b.name));
       });
       const groupKeep = selectByPolicy(sorted, policy);
       for (const item of groupKeep) keep.add(item.id);
@@ -1299,6 +1352,40 @@ export function assertPolicyNotDestructive(policy = {}) {
 }
 
 /**
+ * Parses the timestamp retention orders by, in milliseconds.
+ *
+ * Encrypted backups carry an ISO `createdAt` in the container metadata.
+ * Unencrypted ones (or metadata-less entries) fall back to pCloud's `modified`,
+ * which the docs describe as an HTTP-date string ("Wed, 02 Oct 2013 ...") but
+ * some regions/proxies can return as unix seconds. `Date.parse(1700000000)` is
+ * NaN and `Date.parse(0)` is 1 Jan 2000, so both must be handled explicitly —
+ * a numeric timestamp silently sorting as 0 is a retention data-loss path.
+ */
+export function itemTimestampMs(item = {}) {
+  for (const raw of [item.createdAt, item.modified, item.created]) {
+    if (raw === undefined || raw === null || raw === '') continue;
+    if (raw instanceof Date) {
+      const t = raw.getTime();
+      if (Number.isFinite(t)) return t;
+      continue;
+    }
+    if (typeof raw === 'number') {
+      if (Number.isFinite(raw) && raw > 0) return raw < 1e12 ? raw * 1000 : raw;
+      continue;
+    }
+    const text = String(raw).trim();
+    if (/^\d+(\.\d+)?$/.test(text)) {
+      const n = Number(text);
+      if (n > 0) return n < 1e12 ? n * 1000 : n;
+      continue;
+    }
+    const t = Date.parse(text);
+    if (Number.isFinite(t)) return t;
+  }
+  return NaN;
+}
+
+/**
  * Given backups sorted newest-first, returns the subset to keep.
  *
  * Rules are a union: an object is kept if ANY rule matches it.
@@ -1330,13 +1417,11 @@ export function selectByPolicy(sortedNewestFirst, policy = {}) {
   if (keepDays > 0) {
     // Anchor the window to the newest backup rather than "now", so an idle
     // backup set keeps its most recent N days instead of being wiped.
-    const newest = sortedNewestFirst
-      .map((item) => Date.parse(item.createdAt ?? item.modified ?? 0))
-      .find((t) => Number.isFinite(t));
+    const newest = sortedNewestFirst.map(itemTimestampMs).find((t) => Number.isFinite(t) && t > 0);
     if (newest !== undefined) {
       const cutoff = newest - keepDays * 86_400_000;
       for (const item of sortedNewestFirst) {
-        const t = Date.parse(item.createdAt ?? item.modified ?? 0);
+        const t = itemTimestampMs(item);
         if (Number.isFinite(t) && t >= cutoff) keep.add(item);
       }
     }
@@ -1352,8 +1437,8 @@ export function selectByPolicy(sortedNewestFirst, policy = {}) {
     if (!count || count <= 0) continue;
     const seen = new Set();
     for (const item of sortedNewestFirst) {
-      const t = Date.parse(item.createdAt ?? item.modified ?? 0);
-      if (!Number.isFinite(t)) continue;
+      const t = itemTimestampMs(item);
+      if (!Number.isFinite(t) || t <= 0) continue;
       const key = keyFn(new Date(t));
       if (seen.has(key)) continue;
       seen.add(key);

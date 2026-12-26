@@ -257,9 +257,10 @@ Multipart upload.
 
 **`size` is mandatory.** Without it the method throws rather than sending a
 chunked body, because the live endpoint answers those with HTTP 501 (the public
-upload docs allow omitting `Content-Length`; this is an observed endpoint
-quirk). The computed `Content-Length` includes the multipart preamble, file
-header and epilogue.
+`uploadfile` page does not specify `Content-Length`; this is an observed
+endpoint quirk). The computed `Content-Length` includes the multipart preamble,
+file header and epilogue. `ctime` (unix seconds, requires `mtime`) is forwarded
+when the caller passes it.
 
 `noPartial` defaults to `true` and sends `nopartial=1`, so a connection that
 drops mid-upload does not leave a truncated object under the backup name
@@ -402,11 +403,12 @@ the whole listing.
 its direct children. Sorted by name. Single-pass tree walk — the listing is not
 duplicated in memory.
 
-### `open(fileid) → { stream, result?, metadata }`
+### `open(fileid, { signal? }?) → { stream, result?, metadata }`
 
 Opens a backup for reading. In encrypted mode `stream` is already plaintext and
 `result` is the settling promise. `metadata.size` is the plaintext size, resolved
 via `readMetadata` (cached), so the HTTP layer can send `Content-Length`.
+`signal` aborts the header wait and the response body (client disconnect).
 
 `open`/`remove`/`verify`/`statBackup`/`listRevisions` first prove the fileid is
 inside `backupFolder` (`_assertInBackupFolder`), so a token holder cannot reach
@@ -416,11 +418,13 @@ objects elsewhere in the pCloud account. Files outside the folder 404.
 exceeds the probe (up to the 1 MiB writer limit) it fetches the exact remaining
 header length.
 
-### `verify(fileid) → { id, ok, size, sha256, encrypted }`
+### `verify(fileid, { signal? }?) → { id, ok, size, sha256, encrypted }`
 
 Reads and decrypts the whole object. Success means every GCM tag validated and
 the terminator's size and sha256 matched. For unencrypted objects it reports the
-byte count and `sha256: null`.
+byte count and `sha256: null`. `signal` aborts a verification whose client has
+disconnected; `open(fileid, { signal })` is used the same way by the download
+handler.
 
 ### `remove(fileid)` / `ensureFolder(path)` / `rootFolderId()` / `folderForName(name)`
 
@@ -456,6 +460,12 @@ Returns a `Set` of items to keep. Rules are a **union** — kept if any matches.
 that silently stopped producing backups for longer than the window would
 otherwise make every remaining object look expired. The day/week/month buckets
 take the newest item in each of the N most recent buckets.
+
+### `itemTimestampMs(item)` *(exported)*
+
+Parses the timestamp retention orders by. Handles ISO `createdAt`, pCloud HTTP-date
+`modified` strings, and numeric unix seconds (some regions return numbers, for
+which `Date.parse` is `NaN`; `0` is also no longer treated as 1970).
 
 ### `isoWeekKey(date)` *(exported)*
 

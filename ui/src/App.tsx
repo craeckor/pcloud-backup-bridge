@@ -460,7 +460,11 @@ function BackupRow({
   onAction: (action: ActionKind, backup: BackupEntry) => void;
 }) {
   const size = backup.plaintextSize ?? backup.size;
-  const created = backup.createdAt ?? backup.metadata?.createdAt ?? (backup.created ? backup.created * 1000 : undefined);
+  const created =
+    backup.createdAt ??
+    backup.metadata?.createdAt ??
+    backup.created ??
+    (typeof backup.modified === 'number' ? backup.modified * 1000 : backup.modified);
   return (
     <TableRow>
       <TableCell className="max-w-[320px]">
@@ -535,6 +539,7 @@ function Dashboard({
   const [selectedFolder, setSelectedFolder] = useState('');
   const [expandedFolders, setExpandedFolders] = useState<Set<string>>(() => new Set());
   const [query, setQuery] = useState('');
+  const [visibleLimit, setVisibleLimit] = useState(200);
   const [action, setAction] = useState<{ kind: ActionKind; backup: BackupEntry } | null>(null);
   const [deleteConfirm, setDeleteConfirm] = useState<BackupEntry | null>(null);
 
@@ -557,9 +562,21 @@ function Dashboard({
   }, [onLogout]);
 
   useEffect(() => {
+    let cancelled = false;
+    let timer = 0;
+    // Schedule the next poll AFTER the previous one finishes. A slow overview
+    // (10k backups, cold metadata cache) used to overlap with the next
+    // setInterval tick and stack requests.
+    const tick = async () => {
+      await load();
+      if (!cancelled) timer = window.setTimeout(tick, 30_000);
+    };
     load();
-    const timer = window.setInterval(() => load(), 30_000);
-    return () => window.clearInterval(timer);
+    timer = window.setTimeout(tick, 30_000);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
   }, [load]);
 
   const backups = data?.backups.ok ? data.backups.data?.backups ?? [] : [];
@@ -824,11 +841,22 @@ function Dashboard({
                           </TableRow>
                         </TableHeader>
                         <TableBody>
-                          {visible.map((backup) => (
+                          {visible.slice(0, visibleLimit).map((backup) => (
                             <BackupRow key={backup.id} backup={backup} onAction={triggerAction} />
                           ))}
                         </TableBody>
                       </Table>
+                    )}
+                    {visible.length > visibleLimit && (
+                      <div className="flex justify-center px-6 pt-4">
+                        <Button
+                          variant="outline"
+                          size="sm"
+                          onClick={() => setVisibleLimit((limit) => limit + 200)}
+                        >
+                          Show more ({visible.length - visibleLimit} remaining)
+                        </Button>
+                      </div>
                     )}
                   </CardContent>
                 </Card>

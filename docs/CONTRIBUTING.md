@@ -37,7 +37,7 @@ that skips the cipher leaks a backup to the provider silently.
 The client throws rather than sending a chunked body.
 
 *Why:* the live pCloud upload endpoint answers chunked uploads with HTTP 501
-(observed against the API; the public docs allow omitting `Content-Length` on a
+(observed against the API; the public `uploadfile` page does not specify `Content-Length` on a
 multipart POST, so this is an endpoint quirk, not a documented requirement).
 Hence `containerSize()` and `spoolToTemp()` for unknown sizes.
 
@@ -666,7 +666,8 @@ the code is right and both docs are wrong.
 
 Before you consider a change done:
 
-- [ ] `npm test` passes (expect 184 tests, 2 skipped on Windows).
+- [ ] `npm test` passes (root bridge suite) and `cd ui && npm test` passes
+      (dashboard suite; 1 integration test is skipped on Windows).
 - [ ] `npm run check` passes.
 - [ ] New behaviour has a test that fails without the change.
 - [ ] No new dependency.

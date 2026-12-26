@@ -1,8 +1,9 @@
 import { randomUUID } from 'node:crypto';
-import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { AppError, badRequest, conflict, notFound } from '../util/errors.js';
 import { validatePassword, validateUsername } from '../config.js';
+import { withStoreFileLock } from './store-lock.js';
 import {
   dummySecretHash,
   hashSecret,
@@ -63,11 +64,63 @@ export class UserStore {
     this._loaded = false;
     this._existedAtInit = false;
     this._queue = Promise.resolve();
+    this._fileSignature = null;
+  }
+
+  _statFile() {
+    try {
+      const info = statSync(this.file);
+      return `${info.mtimeMs}:${info.size}`;
+    } catch {
+      return 'missing';
+    }
+  }
+
+  /**
+   * Reloads users.json when another process (the documented `pcloud-ui user`
+   * CLI, run in a separate container/process) changed it. Without this, a
+   * removed user's session and old password kept working until restart, and a
+   * newly added user could not sign in at all.
+   */
+  reloadIfChanged() {
+    if (!this._loaded) return false;
+    const signature = this._statFile();
+    if (signature === this._fileSignature) return false;
+    this._fileSignature = signature;
+    if (signature === 'missing') {
+      if (this.users.length > 0) {
+        this.users = [];
+        return true;
+      }
+      return false;
+    }
+    let parsed;
+    try {
+      parsed = JSON.parse(readFileSync(this.file, 'utf8'));
+    } catch (err) {
+      // A half-written or briefly unreadable file must not wipe the working
+      // in-memory user list; keep the previous snapshot and log.
+      this.logger?.warn?.('Could not reload users file; keeping previous state', {
+        message: err?.message ?? String(err),
+      });
+      return false;
+    }
+    if (!parsed || typeof parsed !== 'object' || !Array.isArray(parsed.users)) {
+      this.logger?.warn?.('users file is malformed; keeping previous state');
+      return false;
+    }
+    const next = parsed.users.filter(
+      (u) => u && typeof u.username === 'string' && typeof u.passwordHash === 'string',
+    );
+    const before = JSON.stringify(this.users);
+    this.users = next;
+    return JSON.stringify(next) !== before;
   }
 
   async init() {
     if (this._loaded) return;
     this._existedAtInit = existsSync(this.file);
+    this._fileSignature = this._statFile();
     if (this._existedAtInit) {
       let parsed;
       try {
@@ -101,10 +154,17 @@ export class UserStore {
   }
 
   _persist() {
-    writeJsonAtomic(this.file, { version: 1, users: this.users });
+    // Under a cross-process lock, reload first so a CLI user change that
+    // landed while this process was running is not overwritten.
+    withStoreFileLock(this.file, () => {
+      this.reloadIfChanged();
+      writeJsonAtomic(this.file, { version: 1, users: this.users });
+    });
+    this._fileSignature = this._statFile();
   }
 
   list() {
+    this.reloadIfChanged();
     return this.users.map(({ id, username, createdAt, updatedAt, disabled }) => ({
       id,
       username,
@@ -115,15 +175,18 @@ export class UserStore {
   }
 
   count() {
+    this.reloadIfChanged();
     return this.users.length;
   }
 
   findByUsername(username) {
+    this.reloadIfChanged();
     const key = usernameKey(username);
     return this.users.find((u) => usernameKey(u.username) === key) ?? null;
   }
 
   findById(id) {
+    this.reloadIfChanged();
     return this.users.find((u) => u.id === id) ?? null;
   }
 

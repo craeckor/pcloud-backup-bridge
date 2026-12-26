@@ -638,12 +638,13 @@ With `prune=true` the response also carries what was removed:
 — it would otherwise delete every other backup in the directory.
 
 > **Send a `Content-Length`.** The live upload endpoint answers chunked uploads
-> with HTTP 501 (the public docs allow omitting it on a multipart POST; the
-> bridge follows the observed endpoint behaviour), so the exact body size is
-> needed before streaming starts. `curl --data-binary @file` and any client that
-> sets `Content-Length` work. If the size is unknown (chunked request body), the
-> bridge spools the plaintext to a temp file first to learn the size, then
-> uploads — correct, but it needs disk space equal to the backup.
+> with HTTP 501 (the public `uploadfile` page does not specify
+> `Content-Length`; the live endpoint requires an exact one — observed), so the
+> exact body size is needed before streaming starts. `curl --data-binary @file`
+> and any client that sets `Content-Length` work. If the size is unknown
+> (chunked request body), the bridge spools the plaintext to a temp file first
+> to learn the size, then uploads — correct, but it needs disk space equal to
+> the backup.
 
 ### `GET /api/v1/backups/:id`
 
@@ -821,10 +822,13 @@ without the bridge and backups are still encrypted client-side.
   tree, encryption state and every backup (name, size, date, source).
 - **Verify / download / delete** — each requires the signed-in user to re-enter
   their username and password; the credentials must belong to that session user.
-- **Read API without authentication** — `GET /api/overview`, `GET /api/health`,
-  `GET /api/backups`, `GET /api/backups/:id/meta`,
+- **Read API without authentication** (default; set `UI_PUBLIC_READ=false` to
+  require a session — the compose file does) — `GET /api/overview`,
+  `GET /api/health`, `GET /api/backups`, `GET /api/backups/:id/meta`,
   `GET /api/backups/:id/revisions`, `GET /api/folders` (`/api/read/...` is an
-  explicit alias).
+  explicit alias). The read surface exposes the pCloud account email, quota,
+  backup folder, backup names/sizes/hashes and folder tree, so only leave it
+  unauthenticated when port 8788 is reachable from loopback/trusted networks.
 - **Write API with authentication** — `POST /api/backups/:id/verify`,
   `POST /api/backups/:id/download`, `DELETE /api/backups/:id`
   (`/api/write/...` is an explicit alias). A session cookie plus the re-entered

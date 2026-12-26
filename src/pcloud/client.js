@@ -677,6 +677,7 @@ export class PCloudClient {
    * @param {AsyncIterable<Buffer>|Readable} options.body
    * @param {number} [options.size] known content length
    * @param {number} [options.mtime] unix seconds
+   * @param {number} [options.ctime] unix seconds; requires `mtime` (docs)
    * @param {boolean} [options.renameIfExists]
    * @param {string} [options.progressHash]
    */
@@ -686,6 +687,7 @@ export class PCloudClient {
     body,
     size,
     mtime,
+    ctime,
     renameIfExists = false,
     noPartial = true,
     progressHash,
@@ -699,6 +701,9 @@ export class PCloudClient {
 
     const fields = { folderid: String(folderid) };
     if (mtime) fields.mtime = String(mtime);
+    // docs.pcloud.com/methods/file/uploadfile.html: ctime sets the created
+    // time and "it's required to provide mtime to set ctime".
+    if (mtime && ctime) fields.ctime = String(ctime);
     if (renameIfExists) fields.renameifexists = '1';
     // docs.pcloud.com/methods/file/uploadfile.html: with nopartial set a
     // partially uploaded file is not saved when the connection breaks. Without
@@ -901,7 +906,15 @@ export class PCloudClient {
         { hosts: [next.host], path: `${next.pathname}${next.search}` },
         0,
       );
-      if (validated !== next.toString()) {
+      // Compare normalised hrefs so an explicit default port (`cdn.pcloud.com:443`)
+      // in the Location is not rejected as if it were a different origin.
+      let validatedHref;
+      try {
+        validatedHref = new URL(validated).href;
+      } catch {
+        validatedHref = null;
+      }
+      if (validatedHref !== next.href) {
         // downloadUrl rebuilds the URL; reconstructing must match exactly, or
         // something about the Location (userinfo, odd authority) was not
         // validated.
@@ -921,11 +934,16 @@ export class PCloudClient {
    * minutes. The abort is cleared as soon as the headers arrive, leaving body
    * streaming unbounded.
    */
-  async downloadFile(fileid, { headersTimeoutMs = DEFAULT_TIMEOUT_MS } = {}) {
+  async downloadFile(fileid, { headersTimeoutMs = DEFAULT_TIMEOUT_MS, signal } = {}) {
     const link = await this.getFileLink(fileid);
     const url = this.downloadUrl(link, fileid);
 
     const controller = new AbortController();
+    const onAbort = () => controller.abort(signal.reason ?? new Error('download aborted'));
+    if (signal) {
+      if (signal.aborted) controller.abort(signal.reason);
+      else signal.addEventListener('abort', onAbort, { once: true });
+    }
     const timer = headersTimeoutMs
       ? setTimeout(
           () => controller.abort(new Error(`pCloud sent no response body within ${headersTimeoutMs}ms`)),
@@ -935,14 +953,24 @@ export class PCloudClient {
     let res;
     try {
       res = await this.fetchDownload(url, { signal: controller.signal });
+    } catch (err) {
+      signal?.removeEventListener?.('abort', onAbort);
+      throw err;
     } finally {
       // Release the timer before the body is consumed: from here on the
       // download is limited by bandwidth, not by a clock.
       if (timer) clearTimeout(timer);
     }
+    // The caller's abort must also tear down the body, not just the header
+    // wait: a client that disconnects mid-verify has no consumer to stop it.
+    if (signal) {
+      if (signal.aborted) controller.abort(signal.reason);
+      else signal.addEventListener('abort', onAbort, { once: true });
+    }
     if (!res.ok) {
       // Cancel the unused body so the socket is returned to the pool now
       // instead of waiting for garbage collection.
+      signal?.removeEventListener?.('abort', onAbort);
       await res.body?.cancel?.().catch(() => {});
       const err = upstreamError(`Download failed with HTTP ${res.status}`, { fileid, status: res.status });
       this.health?.recordFailure(err, 'download');

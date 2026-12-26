@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os';
 import { Readable } from 'node:stream';
 import { MockPCloud } from './mock-pcloud.js';
 import { PCloudClient } from '../src/pcloud/client.js';
-import { BackupStore } from '../src/store/backup-store.js';
+import { BackupStore, selectByPolicy, itemTimestampMs } from '../src/store/backup-store.js';
 import { MetadataCache } from '../src/store/metadata-cache.js';
 import { silentLogger } from '../src/util/log.js';
 
@@ -1332,6 +1332,45 @@ test('non-recursive listing with a nested prefix returns that folder children', 
     assert.deepEqual(db.map((b) => b.name), ['db/x.bin']);
     const missing = await store.list({ prefix: 'nope', recursive: false, withMetadata: false });
     assert.deepEqual(missing, []);
+  } finally {
+    await mock.close();
+  }
+});
+
+test('retention orders unencrypted numeric unix timestamps correctly', () => {
+  // Some regions return `modified` as unix seconds rather than an HTTP-date.
+  // Date.parse(1700000000) is NaN, so a numeric timestamp used to sort as 0 and
+  // anchor keepDays near the epoch — deleting data it should keep.
+  assert.equal(itemTimestampMs({ modified: 1700000000 }), 1_700_000_000_000);
+  assert.equal(itemTimestampMs({ modified: '1700000000' }), 1_700_000_000_000);
+  assert.equal(itemTimestampMs({ modified: 'Wed, 02 Oct 2013 14:29:11 +0000' }), Date.parse('2013-10-02T14:29:11Z'));
+  const base = 1_700_000_000_000;
+  const items = [
+    { id: 1, modified: Math.floor((base - 10 * 86_400_000) / 1000) },
+    { id: 2, modified: Math.floor((base - 2 * 86_400_000) / 1000) },
+    { id: 3, modified: Math.floor(base / 1000) },
+  ];
+  const sorted = [...items].sort((a, b) => itemTimestampMs(b) - itemTimestampMs(a));
+  const keep = selectByPolicy(sorted, { keepDays: 3 });
+  assert.deepEqual([...keep].map((i) => i.id).sort(), [2, 3], 'only the newest 3-day window is kept');
+});
+
+test('a backup is still in scope when stat omits parentfolderid but the path is under the backup folder', async () => {
+  const { mock, store } = await setup();
+  try {
+    const inside = await store.upload({ name: 'db/ok.bin', body: Readable.from([Buffer.from('ok')]) });
+    // Simulate a region whose `stat` lacks parentfolderid but returns `path`.
+    const original = mock._meta.bind(mock);
+    mock._meta = (file) => {
+      const meta = original(file);
+      if (file.fileid === inside.id) {
+        delete meta.parentfolderid;
+        meta.path = '/Backups/db/ok.bin';
+      }
+      return meta;
+    };
+    assert.ok(await store.statBackup(inside.id));
+    mock._meta = original;
   } finally {
     await mock.close();
   }

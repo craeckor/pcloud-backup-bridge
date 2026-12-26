@@ -163,10 +163,16 @@ export class HealthMonitor {
         status = 'degraded';
         reasons.push('no successful pCloud call since startup');
       }
-    } else if (this.lastActivityAt > this.lastSuccessAt && now - this.lastSuccessAt > this.staleAfterMs) {
+    } else if (
+      status !== 'error' &&
+      this.lastActivityAt > this.lastSuccessAt &&
+      now - this.lastSuccessAt > this.staleAfterMs
+    ) {
       // We have attempted calls since the last success and it is now stale, so
       // calls are failing to reach pCloud. A bridge with no traffic at all has
-      // lastActivityAt === lastSuccessAt and is idle, not broken.
+      // lastActivityAt === lastSuccessAt and is idle, not broken. Never let the
+      // staleness branch overwrite an 'error' (rejected credential): /health
+      // must stay 503 so the healthcheck keeps failing.
       status = 'degraded';
       reasons.push(`no successful pCloud call in ${Math.round((now - this.lastSuccessAt) / 1000)}s`);
     }

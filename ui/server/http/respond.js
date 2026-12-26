@@ -1,24 +1,46 @@
 import { AppError, badRequest, payloadTooLarge } from '../util/errors.js';
 
 /** Reads a request body into a Buffer with a size cap. */
-export async function readBody(req, { limit = 1024 * 1024 } = {}) {
+export async function readBody(req, { limit = 1024 * 1024, stallTimeoutMs = 120_000 } = {}) {
   const chunks = [];
   let total = 0;
-  for await (const chunk of req) {
-    total += chunk.length;
-    if (limit > 0 && total > limit) {
-      req.pause();
-      throw payloadTooLarge(`Request body exceeds ${limit} bytes`);
+  let timer = null;
+  let stalled = null;
+  const arm = () => {
+    if (!stallTimeoutMs || stallTimeoutMs <= 0) return;
+    if (timer) {
+      timer.refresh();
+      return;
     }
-    chunks.push(chunk);
+    timer = setTimeout(() => {
+      stalled = new Error(`request body stalled: no data for ${stallTimeoutMs}ms`);
+      req.destroy(stalled);
+    }, stallTimeoutMs);
+    timer.unref?.();
+  };
+  arm();
+  try {
+    for await (const chunk of req) {
+      arm();
+      total += chunk.length;
+      if (limit > 0 && total > limit) {
+        req.pause();
+        throw payloadTooLarge(`Request body exceeds ${limit} bytes`);
+      }
+      chunks.push(chunk);
+    }
+  } catch (err) {
+    throw stalled ?? err;
+  } finally {
+    if (timer) clearTimeout(timer);
   }
   const body = Buffer.concat(chunks);
   chunks.length = 0;
   return body;
 }
 
-export async function readJson(req, { limit = 1024 * 1024 } = {}) {
-  const buf = await readBody(req, { limit });
+export async function readJson(req, { limit = 1024 * 1024, stallTimeoutMs } = {}) {
+  const buf = await readBody(req, { limit, ...(stallTimeoutMs !== undefined ? { stallTimeoutMs } : {}) });
   if (buf.length === 0) return {};
   try {
     const parsed = JSON.parse(buf.toString('utf8'));

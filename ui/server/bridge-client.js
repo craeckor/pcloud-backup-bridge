@@ -198,6 +198,12 @@ function mapBridgeError(status, code, message) {
       code: 'bridge_auth_failed',
     });
   }
+  // The bridge answers 503 for its concurrency cap (with Retry-After) and 502
+  // for pCloud failures. Collapsing both to 502 told the dashboard "upstream
+  // error" when the bridge was merely busy; surface 503 as busy/retryable.
+  if (status === 503) {
+    return new AppError(safe, { status: 503, code: code || 'bridge_busy' });
+  }
   if (status === 429) {
     return new AppError(safe, { status: 429, code: code || 'rate_limited' });
   }
